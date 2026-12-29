@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 import tempfile
 import threading
@@ -96,6 +97,8 @@ class AgyAdapter(AgentAdapter):
         self._cached_version: str | None = None
         self._cached_caps: AdapterCapabilities | None = None
         self._last_fingerprint: str = ""
+        self._last_account_ref: str = ""
+        self._last_version_for_caps: str = ""
         self._role_sessions: dict[tuple[str, str, str], str] = {}
 
     def _ensure_binary(self) -> Path:
@@ -271,14 +274,27 @@ class AgyAdapter(AgentAdapter):
         for b in buckets:
             win = str(b.get("window") or b.get("id") or "")
             frac = b.get("remaining_fraction")
-            if isinstance(frac, (int, float)) and not isinstance(frac, bool):
+            if (
+                isinstance(frac, (int, float))
+                and not isinstance(frac, bool)
+                and math.isfinite(float(frac))
+                and 0.0 <= float(frac) <= 1.0
+            ):
                 fractions[win] = float(frac)
-                if frac <= 0:
+                if float(frac) <= 0.0:
                     exhausted = True
                     if not resets_at and isinstance(b.get("reset_time"), str):
                         resets_at = b["reset_time"]
             else:
                 has_unknown_bucket = True
+
+        # R06: Invalidate cached model capabilities whenever account or CLI version changes
+        acct_changed = bool(self._last_account_ref and self._last_account_ref != acct_hash)
+        ver_changed = bool(self._last_version_for_caps and self._last_version_for_caps != (self._cached_version or ""))
+        if acct_changed or ver_changed:
+            self._cached_caps = None
+        self._last_account_ref = acct_hash
+        self._last_version_for_caps = self._cached_version or ""
 
         fp = hashlib.sha256(
             json.dumps(

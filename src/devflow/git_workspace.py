@@ -5,6 +5,7 @@ import hashlib
 import os
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -310,6 +311,7 @@ class GitWorkspace:
         allowed_globs: list[str] | tuple[str, ...] | None = None,
         expected_parent_sha: str | None = None,
         expected_tree_id: str | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> CheckpointInfo:
         ident = self.verify_repo_identity()
         if ident.branch in _PROTECTED_BRANCHES:
@@ -346,6 +348,9 @@ class GitWorkspace:
                 raise GitWorkspaceError(
                     f"Staged tree mismatch before commit: expected {expected_tree_id}, actual {staged_tree}"
                 )
+        # R02: Final cancellation check immediately before `git commit`
+        if should_cancel is not None and should_cancel():
+            raise GitWorkspaceError("Checkpoint commit aborted due to cancellation")
         parent_sha = ident.head_sha
         self._git(["commit", "-m", message])
         new_sha = self.current_head()

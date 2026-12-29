@@ -402,6 +402,225 @@ class TestP2ReviewRegressions(unittest.TestCase):
             cp = ws.commit_checkpoint(base_commit=base, message="rename", allowed_globs=changed, expected_tree_id=tree)
             self.assertEqual(ws.commit_tree_id(cp.commit_sha), tree)
 
+    def test_round3_regressions(self) -> None:
+        # R01: wrong run_id and invalid legacy P1 dev report must NOT commit
+        for wrong_run, legacy in ((True, False), (False, True)):
+            with self.subTest(wrong_run=wrong_run, legacy=legacy):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp)
+                    ws, base = runner._init_isolated_repo(path / "repo")
+                    ws.create_or_switch_branch("devflow/r3-dev")
+                    agy = MockAdapter("antigravity")
+
+                    def finish(req, handle, _wr=wrong_run, _leg=legacy):
+                        f = ws.path / "calculator.py"
+                        f.write_text(
+                            f.read_text(encoding="utf-8").replace(
+                                "    return a / b",
+                                '    if b == 0:\n        raise ValueError("division by zero")\n    return a / b',
+                            ),
+                            encoding="utf-8",
+                        )
+                        data = {
+                            "schema_version": 1,
+                            "stage_id": "P2-S1",
+                            "status": "completed",
+                            "modified_files": ["calculator.py"],
+                            "summary": "updated",
+                        }
+                        if _leg:
+                            data["changed_files"] = data.pop("modified_files")
+                            data["base_commit"] = "not-a-sha"
+                            data["candidate_commit"] = "not-a-sha"
+                            data["tests_run"] = ["bad-type"]
+                        return AgentResult(
+                            "previous-run" if _wr else req.run_id,
+                            0,
+                            "result.SUCCESS",
+                            data,
+                            None,
+                            handle.session_id,
+                        )
+
+                    agy.push_script(MockScriptStep(result_factory=finish))
+                    adapter = runner._VerifiedDevAdapter(
+                        agy,
+                        ws,
+                        base_sha=base,
+                        allowed_globs=["calculator.py"],
+                        approved_tests=[("unit-safe-divide", [sys.executable, "-B", "-m", "unittest", "test_calculator.py"])],
+                    )
+                    ctrl = DevFlowController(DevFlowConfig(db_path=path / "db", evidence_dir=path / "ev"), {"antigravity": adapter})
+                    try:
+                        ctrl.register_project(project_id="p", name="p", workspace_path=str(ws.path))
+                        ctrl.set_role_config("p", DEV)
+                        ctrl.add_stage(project_id="p", stage_id="P2-S1", title="x", base_commit=base, required_tests=["unit-safe-divide"])
+                        ctrl.enqueue_stage(project_id="p", stage_id="P2-S1")
+                        ctrl.run_until_idle()
+                        self.assertEqual(ws.current_head(), base)
+                        self.assertEqual(ctrl.get_stage("p", "P2-S1")["status"], "PAUSED")
+                    finally:
+                        ctrl.close()
+
+        # R02: stop after git write-tree prevents commit
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            ws, base = runner._init_isolated_repo(path / "repo")
+            ws.create_or_switch_branch("devflow/r3-stop")
+            agy = MockAdapter("antigravity")
+
+            def finish_ok(req, handle):
+                f = ws.path / "calculator.py"
+                f.write_text(
+                    f.read_text(encoding="utf-8").replace(
+                        "    return a / b",
+                        '    if b == 0:\n        raise ValueError("division by zero")\n    return a / b',
+                    ),
+                    encoding="utf-8",
+                )
+                return AgentResult(
+                    req.run_id,
+                    0,
+                    "result.SUCCESS",
+                    {"schema_version": 1, "stage_id": "P2-S1", "status": "completed", "modified_files": ["calculator.py"], "summary": "updated"},
+                    None,
+                    handle.session_id,
+                )
+
+            agy.push_script(MockScriptStep(result_factory=finish_ok))
+            adapter = runner._VerifiedDevAdapter(
+                agy,
+                ws,
+                base_sha=base,
+                allowed_globs=["calculator.py"],
+                approved_tests=[("unit-safe-divide", [sys.executable, "-B", "-m", "unittest", "test_calculator.py"])],
+            )
+            ctrl = DevFlowController(DevFlowConfig(db_path=path / "db", evidence_dir=path / "ev"), {"antigravity": adapter})
+            try:
+                ctrl.register_project(project_id="p", name="p", workspace_path=str(ws.path))
+                ctrl.set_role_config("p", DEV)
+                ctrl.add_stage(project_id="p", stage_id="P2-S1", title="x", base_commit=base, required_tests=["unit-safe-divide"])
+                ctrl.enqueue_stage(project_id="p", stage_id="P2-S1")
+                orig_git = ws._git
+                stopped: list[dict] = []
+
+                def intercept_git(args, *a, **kw):
+                    res = orig_git(args, *a, **kw)
+                    if args == ["write-tree"] and not stopped:
+                        stopped.append(ctrl.stop_stage("p", "P2-S1"))
+                    return res
+
+                with patch.object(ws, "_git", side_effect=intercept_git):
+                    ctrl.run_until_idle()
+                self.assertEqual(len(stopped), 1)
+                self.assertEqual(ws.current_head(), base)
+                self.assertEqual(ctrl.db.conn.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0)
+            finally:
+                ctrl.close()
+
+        # R04: Codex reviewer without successful diff inspection MUST pause
+        from devflow.codex_adapter import _CodexRunState
+
+        def run_codex_cmds(cmds):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                mock_dev = MockAdapter("antigravity")
+                codex = CodexAdapter(binary_path=Path(__file__))
+
+                def dev_fn(req, handle):
+                    f = Path(req.authorized_workspace) / "calculator.py"
+                    f.write_text(
+                        f.read_text(encoding="utf-8").replace(
+                            "    return a / b",
+                            '    if b == 0:\n        raise ValueError("division by zero")\n    return a / b',
+                        ),
+                        encoding="utf-8",
+                    )
+                    return AgentResult(
+                        req.run_id,
+                        0,
+                        "result.SUCCESS",
+                        {"schema_version": 1, "stage_id": req.stage_id, "status": "completed", "modified_files": ["calculator.py"], "summary": "updated"},
+                        None,
+                        handle.session_id,
+                    )
+
+                mock_dev.push_script(MockScriptStep(result_factory=dev_fn))
+
+                def launch(req):
+                    sha = req.candidate_commit
+                    events = [{"type": "thread.started", "thread_id": "mock"}]
+                    for cmd, code in cmds:
+                        cmd = cmd.replace("git diff", f"git diff {req.base_commit}..{sha}")
+                        events.append(
+                            {
+                                "type": "item.completed",
+                                "item": {
+                                    "type": "command_execution",
+                                    "command": cmd,
+                                    "status": "completed" if code == 0 else "failed",
+                                    "exit_code": code,
+                                    "aggregated_output": "ok" if code == 0 else "fatal: bad revision",
+                                },
+                            }
+                        )
+                    events.append({"type": "turn.completed"})
+                    proc = SimpleNamespace(stdout=io.StringIO("".join(json.dumps(e) + "\n" for e in events)), stderr=io.StringIO(), wait=lambda timeout: 0)
+                    out = root / "out.json"
+                    out.write_text(
+                        json.dumps({"schema_version": 1, "stage_id": req.stage_id, "review_round": 1, "candidate_commit": sha, "acceptance": [{"id": "AC-01", "status": "passed", "evidence": "unit-safe-divide"}], "issues": [], "verdict": "pass"}),
+                        encoding="utf-8",
+                    )
+                    codex._runs[req.run_id] = _CodexRunState(req, proc, SimpleNamespace(cleanup=lambda: None), root / "s.json", out, pre_head=sha, pre_status="")
+                    return RunHandle(req.run_id, codex.provider)
+
+                with (
+                    patch.object(runner, "AgyAdapter", return_value=mock_dev),
+                    patch.object(runner, "CodexAdapter", return_value=codex),
+                    patch.object(codex, "check_auth", return_value=mock_dev.auth),
+                    patch.object(codex, "get_capabilities", return_value=mock_dev.capabilities),
+                    patch.object(codex, "check_available", return_value=mock_dev.availability),
+                    patch.object(codex, "start", side_effect=launch),
+                ):
+                    return runner.run_p2_e2e(output_evidence_path=root / "report.json")["controller_stage_status"]
+
+        self.assertEqual(run_codex_cmds([("git diff", 0)]), "PASSED")
+        self.assertEqual(run_codex_cmds([("Get-Location", 0), ("git diff", 128)]), "PAUSED")
+        self.assertEqual(run_codex_cmds([]), "PAUSED")
+
+        # R05: out-of-range quota values rejected as unknown
+        agy = AgyAdapter(binary_path=Path(__file__))
+        usage_bad = {"num_turns": 0, "status": "SUCCESS", "command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 1.25}, {"window": "5h", "remaining_fraction": 0.9}]}]}}}
+        with patch.object(agy, "_run_cli", side_effect=[subprocess.CompletedProcess([], 0, "Signed in (OAuth)", ""), subprocess.CompletedProcess([], 0, json.dumps(usage_bad), "")]):
+            self.assertEqual(agy.check_auth(DEV).quota_status, "unknown")
+
+        codex_bad = CodexAdapter(binary_path=Path(__file__))
+        probe_bad = {"account": {"type": "chatgpt"}, "models": [], "limits": {"rateLimits": {"credits": {"hasCredits": False, "unlimited": False}, "primary": {"usedPercent": 10}, "secondary": {"windowDurationMins": 10080, "usedPercent": -1}}}}
+        with patch.object(codex_bad, "_probe_app_server", return_value=probe_bad):
+            self.assertEqual(codex_bad.check_auth(REV).quota_status, "unknown")
+
+        # R06: Antigravity invalidates model cache when account changes
+        agy2 = AgyAdapter(binary_path=Path(__file__))
+        acct = ["a"]
+
+        def reply(args, **kwargs):
+            out = {
+                "login": f"Signed in (OAuth) {acct[0]}",
+                "usage": json.dumps({"num_turns": 0, "status": "SUCCESS", "command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.8}, {"window": "5h", "remaining_fraction": 0.7}]}]}}}),
+                "models": (DEV.model if acct[0] == "a" else "other-high") + "\tExample\n",
+            }
+            return subprocess.CompletedProcess([], 0, out[args[0]], "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = DevFlowController(DevFlowConfig(db_path=Path(tmp) / "db", evidence_dir=Path(tmp) / "ev"), {agy2.provider: agy2})
+            try:
+                with patch.object(agy2, "check_available", return_value=MockAdapter("antigravity").availability), patch.object(agy2, "_run_cli", side_effect=reply):
+                    self.assertTrue(ctrl._check_dispatch_eligibility(role_config=DEV, dispatch_kind=DispatchKind.START)[0])
+                    acct[0] = "b"
+                    self.assertFalse(ctrl._check_dispatch_eligibility(role_config=DEV, dispatch_kind=DispatchKind.START)[0])
+            finally:
+                ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()
