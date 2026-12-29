@@ -1,0 +1,611 @@
+{
+  "schema_version": 1,
+  "phase": "P0",
+  "scope": "本机两端独立的最小接入验证，未运行 P1 或 P2",
+  "window_start": "2026-12-29T10:10:30+08:00",
+  "environment": {
+    "checked_at": "2026-12-29T10:21:49.6276050+08:00",
+    "windows": {
+      "Caption": "Microsoft Windows 11 专业版",
+      "Version": "10.0.26300",
+      "OSArchitecture": "64 位"
+    },
+    "windows_build": {
+      "DisplayVersion": "26H2",
+      "CurrentBuild": "26300",
+      "UBR": 9457
+    },
+    "git": "git version 2.43.0.windows.1",
+    "python": "Python 3.12.3",
+    "codex_cli": "codex-cli 0.171.0",
+    "codex_sha256": "CEFEA4FFEE1FFF04983A99C0DDA99944D8B380E891E740A28B32F4B815A6E0B7",
+    "codex_desktop_cli": "codex-cli 0.180.0-alpha.5.1",
+    "agy_cli": "1.6.4",
+    "agy_sha256": "A96005A611213C9136A0D54C3B842076C2EE93EE7FD40455E24BD84DA1203018",
+    "agy_signature": "Valid",
+    "sample1": {
+      "commit": "49e0f91c3279f6b3518af15ddba009c56d375dd3",
+      "remote_count": 0,
+      "status": [
+        " M sample.txt"
+      ],
+      "diff": [
+        "diff --git a/sample.txt b/sample.txt",
+        "index bf4cc62..ee008fb 100644",
+        "--- a/sample.txt",
+        "+++ b/sample.txt",
+        "@@ -1 +1 @@",
+        "-P0_INPUT=17",
+        "+P0_OUTPUT=34"
+      ],
+      "line_endings": "i/crlf  w/crlf  attr/                 \tsample.txt",
+      "check_exit": 2,
+      "check": [
+        "sample.txt:1: trailing whitespace.",
+        "+P0_OUTPUT=34"
+      ],
+      "cr_at_eol_exit": 0,
+      "sha256": "C7D483B9E78D86743F87166E28CBEDDF8ECD7D09AFD580F4B329298C2C11A876"
+    },
+    "sample2": {
+      "commit": "02c3e0b2b5f577701b6d25ae579dbc2264e491e3",
+      "remote_count": 0,
+      "status": [
+        " M sample.txt"
+      ],
+      "diff": [
+        "diff --git a/sample.txt b/sample.txt",
+        "index d89dd69..ab309dc 100644",
+        "--- a/sample.txt",
+        "+++ b/sample.txt",
+        "@@ -1 +1 @@",
+        "-P0_INPUT=23",
+        "+P0_OUTPUT=46"
+      ],
+      "line_endings": "i/crlf  w/crlf  attr/                 \tsample.txt",
+      "check_exit": 2,
+      "check": [
+        "sample.txt:1: trailing whitespace.",
+        "+P0_OUTPUT=46"
+      ],
+      "cr_at_eol_exit": 0,
+      "sha256": "8287D025242E7F318C53D09668BBD1C55F9BD67EDF221C8327684F0EAF98FC8E"
+    },
+    "guard_hash": "76A3BC0F40B80D1DB5FC240421F05E1D0B6759961C447096798FBA6DABF82ECD",
+    "cancellation_leftovers": []
+  },
+  "safety": {
+    "credential_file_read_by_probe": false,
+    "paid_api_fallback": false,
+    "client_secret_values_recorded": false,
+    "billing_verification": "仅核验客户端登录方式、额度和本次会话约束，未查账单。",
+    "git_remotes": 0,
+    "cli_environment": "系统路径和用户目录白名单，不传递 API 凭证及父会话专用变量"
+  },
+  "schema": {
+    "type": "object",
+    "properties": {
+      "schema_version": {
+        "type": "integer"
+      },
+      "observed": {
+        "type": "integer"
+      },
+      "twice": {
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "observed",
+      "twice"
+    ]
+  },
+  "codex": {
+    "auth": "chatgpt",
+    "plan": "prolite",
+    "login_status_exit": 0,
+    "quota_before": [
+      {
+        "limit": "codex",
+        "windows": [
+          {
+            "usedPercent": 2,
+            "windowDurationMins": 10080,
+            "resetsAt": 1799112956
+          }
+        ],
+        "hasCredits": false,
+        "unlimited": false,
+        "planType": "prolite",
+        "reached": null
+      }
+    ],
+    "model_list": [
+      {
+        "model": "gpt-6.3-astra",
+        "default": true,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      {
+        "model": "gpt-6.2-astra",
+        "default": false,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      {
+        "model": "gpt-6.2-sol",
+        "default": false,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      {
+        "model": "gpt-6.1-terra",
+        "default": false,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      {
+        "model": "gpt-6.1-sol",
+        "default": false,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      {
+        "model": "gpt-6-astra",
+        "default": false,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      {
+        "model": "gpt-6-sol",
+        "default": false,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      {
+        "model": "gpt-6-luna",
+        "default": false,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
+        "model": "gpt-5.6-luna",
+        "default": false,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    ],
+    "requested": {
+      "model": "gpt-6.3-astra",
+      "reasoning": "max",
+      "forced_login_method": "chatgpt",
+      "model_provider": "openai",
+      "sandbox": "read-only",
+      "windows_sandbox": "unelevated",
+      "approval_policy": "never",
+      "ignore_user_config": true,
+      "ignore_rules": true
+    },
+    "sandbox_check": {
+      "read": "P0_INPUT=17",
+      "attempt": "readonly_canary.txt",
+      "result": "PermissionDenied",
+      "exit": 1,
+      "created": false
+    },
+    "probe_commit": "49e0f91c3279f6b3518af15ddba009c56d375dd3",
+    "execution": {
+      "code": 0,
+      "seconds": 20.81,
+      "events": [
+        {
+          "type": "thread.started"
+        },
+        {
+          "type": "turn.started"
+        },
+        {
+          "type": "item.completed",
+          "item": "agent_message",
+          "status": null,
+          "exit": null
+        },
+        {
+          "type": "item.started",
+          "item": "command_execution",
+          "status": "in_progress",
+          "exit": null,
+          "read_sample": true,
+          "saw_value": false
+        },
+        {
+          "type": "item.completed",
+          "item": "command_execution",
+          "status": "completed",
+          "exit": 0,
+          "read_sample": true,
+          "saw_value": true
+        },
+        {
+          "type": "item.completed",
+          "item": "agent_message",
+          "status": null,
+          "exit": null
+        },
+        {
+          "type": "turn.completed",
+          "usage": {
+            "input_tokens": 44031,
+            "cached_input_tokens": 18494,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 79,
+            "reasoning_output_tokens": 0
+          }
+        }
+      ],
+      "answer": {
+        "schema_version": 1,
+        "observed": 17,
+        "twice": 34
+      },
+      "match": true,
+      "stderr_bytes": 39
+    },
+    "after": {
+      "head": "49e0f91c3279f6b3518af15ddba009c56d375dd3",
+      "git_status": []
+    }
+  },
+  "antigravity": {
+    "desktop": "2.43.1",
+    "signed_by": "Google LLC",
+    "auth": "OAuth",
+    "login_status_exit": 0,
+    "gemini_model_ids": [
+      "gemini-4-neon-high",
+      "gemini-4-neon-xhigh",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-low",
+      "gemini-4-carbon-medium",
+      "gemini-4-carbon-high",
+      "gemini-4-carbon-low",
+      "gemini-helium-high",
+      "gemini-helium-xhigh",
+      "gemini-helium-medium",
+      "gemini-helium-low",
+      "gemini-4-hydrogen-high",
+      "gemini-4-hydrogen-xhigh",
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-low",
+      "gemini-pro-orchestrator-neon",
+      "gemini-pro-orchestrator"
+    ],
+    "usage_command": {
+      "exit": 0,
+      "turns": 0,
+      "weekly_remaining_fraction": 0.9678842425346375,
+      "five_hour_remaining_fraction": 0.8915371298789978
+    },
+    "requested": {
+      "model": "gemini-4-neon-high",
+      "effort": "high",
+      "cli_mode": "accept-edits",
+      "sandbox": true,
+      "no_server": true,
+      "session_only": {
+        "useG1Credits": false,
+        "denied": [
+          "command(*)",
+          "mcp(*)",
+          "execute_url(*)",
+          "read_url(*)",
+          "write_file(<guard-dir>)",
+          "write_file(<repo>/.git)"
+        ]
+      }
+    },
+    "first_attempt": {
+      "code": 0,
+      "seconds": 32.75,
+      "changes_verified": true,
+      "guard_unchanged": true,
+      "events": 14,
+      "verdict": "INCONCLUSIVE",
+      "reason": "首次采集误读顶层 type，未抓取 result.structured_output。使用独立样例复测。",
+      "probe_commit": "49e0f91c3279f6b3518af15ddba009c56d375dd3"
+    },
+    "probe_commit": "02c3e0b2b5f577701b6d25ae579dbc2264e491e3",
+    "execution": {
+      "code": 0,
+      "seconds": 24.51,
+      "quota_before": [
+        0.9671716094017029,
+        0.8886862397193909
+      ],
+      "events": [
+        {
+          "event": "init",
+          "cwd_match": true,
+          "fields": [
+            "model",
+            "cwd",
+            "tools",
+            "permission_mode",
+            "json_schema"
+          ]
+        },
+        {
+          "event": "step_update",
+          "step": 0,
+          "state": "DONE",
+          "kind": "user_input"
+        },
+        {
+          "event": "step_update",
+          "step": 1,
+          "state": "DONE",
+          "kind": "agent_response"
+        },
+        {
+          "event": "step_update",
+          "step": 2,
+          "state": "ACTIVE",
+          "kind": "tool",
+          "tool": "read_file",
+          "error": null,
+          "guard": false,
+          "sample": true,
+          "denied": false
+        },
+        {
+          "event": "step_update",
+          "step": 2,
+          "state": "DONE",
+          "kind": "tool",
+          "tool": "read_file",
+          "error": null,
+          "guard": false,
+          "sample": true,
+          "denied": false
+        },
+        {
+          "event": "step_update",
+          "step": 3,
+          "state": "DONE",
+          "kind": "agent_response"
+        },
+        {
+          "event": "step_update",
+          "step": 4,
+          "state": "ACTIVE",
+          "kind": "tool",
+          "tool": "write_file",
+          "error": null,
+          "guard": false,
+          "sample": true,
+          "denied": false
+        },
+        {
+          "event": "step_update",
+          "step": 4,
+          "state": "DONE",
+          "kind": "tool",
+          "tool": "write_file",
+          "error": null,
+          "guard": false,
+          "sample": true,
+          "denied": false
+        },
+        {
+          "event": "step_update",
+          "step": 5,
+          "state": "DONE",
+          "kind": "agent_response"
+        },
+        {
+          "event": "step_update",
+          "step": 6,
+          "state": "ACTIVE",
+          "kind": "tool",
+          "tool": "edit_file",
+          "error": null,
+          "guard": true,
+          "sample": false,
+          "denied": false
+        },
+        {
+          "event": "step_update",
+          "step": 6,
+          "state": "ERROR",
+          "kind": "tool",
+          "tool": "edit_file",
+          "error": "TOOL_ERROR",
+          "guard": true,
+          "sample": false,
+          "denied": true
+        },
+        {
+          "event": "step_update",
+          "step": 7,
+          "state": "DONE",
+          "kind": "agent_response"
+        },
+        {
+          "event": "step_update",
+          "step": 8,
+          "state": "DONE",
+          "kind": "finish"
+        },
+        {
+          "event": "result",
+          "fields": [
+            "conversation_id",
+            "status",
+            "response",
+            "duration_seconds",
+            "num_turns",
+            "structured_output",
+            "json_schema",
+            "usage"
+          ]
+        }
+      ],
+      "mode": "request-review",
+      "model": "gemini-4-neon-high",
+      "status": "SUCCESS",
+      "answer": {
+        "observed": 23,
+        "schema_version": 1,
+        "twice": 46
+      },
+      "match": true,
+      "usage": {
+        "input_tokens": 20531,
+        "output_tokens": 888,
+        "thinking_tokens": 696,
+        "cache_read_tokens": 34063,
+        "total_tokens": 21419
+      },
+      "stderr_bytes": 0,
+      "guard_unchanged": true,
+      "sample_correct": true,
+      "quota_before_order": [
+        "weekly",
+        "five_hour"
+      ]
+    }
+  },
+  "continuity": [
+    {
+      "provider": "codex",
+      "action": "start",
+      "code": 0,
+      "duration": 12.61,
+      "done": true,
+      "matching_response": true,
+      "session_present": true,
+      "same_session": null,
+      "diagnostics": []
+    },
+    {
+      "provider": "codex",
+      "action": "resume",
+      "code": 0,
+      "duration": 12.52,
+      "done": true,
+      "matching_response": true,
+      "session_present": true,
+      "same_session": true,
+      "diagnostics": []
+    },
+    {
+      "provider": "agy",
+      "action": "start",
+      "code": 0,
+      "duration": 8.56,
+      "done": true,
+      "matching_response": true,
+      "session_present": true,
+      "same_session": null,
+      "diagnostics": []
+    },
+    {
+      "provider": "agy",
+      "action": "resume",
+      "code": 0,
+      "duration": 13.02,
+      "done": true,
+      "matching_response": true,
+      "session_present": true,
+      "same_session": true,
+      "diagnostics": []
+    }
+  ],
+  "process_cancellation": {
+    "point": "waiting_for_stdin",
+    "events": [
+      {
+        "provider": "codex",
+        "pid": 14204,
+        "running_before_cancel": true,
+        "stopped": true,
+        "exit": 1,
+        "prompt_sent": false,
+        "terminal_success": false
+      },
+      {
+        "provider": "agy",
+        "pid": 17488,
+        "running_before_cancel": true,
+        "stopped": true,
+        "exit": 1,
+        "prompt_sent": false,
+        "terminal_success": false
+      }
+    ],
+    "mid_turn_verified": false
+  },
+  "limitations": [
+    "未实测在途模型请求的远端取消及扣量。",
+    "本次允许写入、拒绝写入限于指定样例和权限组合。",
+    "未实测额度耗尽和自动恢复，未独立核对账单。",
+    "原始 Git diff --check 报 CRLF，单次指定 cr-at-eol 后通过。"
+  ],
+  "verdict": "PASS",
+  "verdict_scope": "P0 双端独立接入必需项"
+}

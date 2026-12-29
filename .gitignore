@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Runtime data & local state
+.devflow/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs & temporary files
+*.log
+tmp/
+temp/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
