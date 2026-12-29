@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "stage_id": "P2",
+  "candidate_commit": "2222222222222222222222222222222222222222",
+  "review_round": 2,
+  "acceptance": [
+    {
+      "id": "AC-01",
+      "status": "passed",
+      "evidence": "test-17"
+    }
+  ],
+  "issues": [
+    {
+      "id": "P2-001",
+      "severity": "S0",
+      "status": "reverified_closed",
+      "file": "src/export.py",
+      "line": 42,
+      "impact": "空结果导出时抛出未捕获异常",
+      "evidence": "test-17",
+      "fix": "已添加空结果保护并通过回归测试"
+    }
+  ],
+  "verdict": "pass"
+}

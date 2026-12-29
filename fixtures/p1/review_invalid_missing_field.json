@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "stage_id": "P2",
+  "candidate_commit": "2222222222222222222222222222222222222222",
+  "review_round": 1,
+  "issues": [],
+  "verdict": "pass"
+}
