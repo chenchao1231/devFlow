@@ -442,59 +442,7 @@ class DevFlowController:
                 {"installed": avail.installed, "version": avail.version},
             )
 
-        caps = adapter.get_capabilities()
-        if role_config.model not in caps.supported_models:
-            return (
-                False,
-                ErrorCategory.UNSUPPORTED_MODEL,
-                PauseSource.ANOMALY,
-                f"Unsupported model {role_config.model!r} for provider {role_config.provider}",
-                {"supported_models": list(caps.supported_models)},
-            )
-        allowed_for_model = caps.model_reasoning_efforts.get(role_config.model) if caps.model_reasoning_efforts else None
-        if allowed_for_model is not None:
-            if role_config.reasoning_effort not in allowed_for_model:
-                return (
-                    False,
-                    ErrorCategory.UNSUPPORTED_CAPABILITY,
-                    PauseSource.ANOMALY,
-                    f"Unsupported reasoning effort {role_config.reasoning_effort!r} for model {role_config.model!r}",
-                    {"model": role_config.model, "supported_efforts": list(allowed_for_model)},
-                )
-        elif role_config.reasoning_effort not in caps.reasoning_efforts:
-            return (
-                False,
-                ErrorCategory.UNSUPPORTED_CAPABILITY,
-                PauseSource.ANOMALY,
-                f"Unsupported reasoning effort {role_config.reasoning_effort!r}",
-                {"supported_efforts": list(caps.reasoning_efforts)},
-            )
-        if not caps.structured_output or not caps.terminal_event:
-            return (
-                False,
-                ErrorCategory.UNSUPPORTED_CAPABILITY,
-                PauseSource.ANOMALY,
-                "Adapter lacks required structured_output or terminal_event capability",
-                {},
-            )
-        effective_readonly = role_config.readonly or role_config.role in READONLY_ROLES
-        if effective_readonly and not caps.readonly_enforcement:
-            return (
-                False,
-                ErrorCategory.UNSUPPORTED_CAPABILITY,
-                PauseSource.ANOMALY,
-                "Read-only role requires adapter readonly_enforcement capability",
-                {},
-            )
-        if dispatch_kind == DispatchKind.RESUME and not caps.session_resume:
-            return (
-                False,
-                ErrorCategory.UNSUPPORTED_CAPABILITY,
-                PauseSource.ANOMALY,
-                f"Provider {role_config.provider} does not support session_resume",
-                {},
-            )
-
+        # R06: Probe auth/account FIRST so any account-scoped capability refresh applies to THIS check.
         auth = adapter.check_auth(role_config)
         evidence = redact_value(
             {
@@ -546,6 +494,59 @@ class DevFlowController:
                 PauseSource.QUOTA,
                 f"Subscription quota status unknown ({auth.quota_status!r}): {auth.reason}",
                 evidence,
+            )
+
+        caps = adapter.get_capabilities()
+        if role_config.model not in caps.supported_models:
+            return (
+                False,
+                ErrorCategory.UNSUPPORTED_MODEL,
+                PauseSource.ANOMALY,
+                f"Unsupported model {role_config.model!r} for provider {role_config.provider}",
+                {"supported_models": list(caps.supported_models)},
+            )
+        allowed_for_model = caps.model_reasoning_efforts.get(role_config.model) if caps.model_reasoning_efforts else None
+        if allowed_for_model is not None:
+            if role_config.reasoning_effort not in allowed_for_model:
+                return (
+                    False,
+                    ErrorCategory.UNSUPPORTED_CAPABILITY,
+                    PauseSource.ANOMALY,
+                    f"Unsupported reasoning effort {role_config.reasoning_effort!r} for model {role_config.model!r}",
+                    {"model": role_config.model, "supported_efforts": list(allowed_for_model)},
+                )
+        elif role_config.reasoning_effort not in caps.reasoning_efforts:
+            return (
+                False,
+                ErrorCategory.UNSUPPORTED_CAPABILITY,
+                PauseSource.ANOMALY,
+                f"Unsupported reasoning effort {role_config.reasoning_effort!r}",
+                {"supported_efforts": list(caps.reasoning_efforts)},
+            )
+        if not caps.structured_output or not caps.terminal_event:
+            return (
+                False,
+                ErrorCategory.UNSUPPORTED_CAPABILITY,
+                PauseSource.ANOMALY,
+                "Adapter lacks required structured_output or terminal_event capability",
+                {},
+            )
+        effective_readonly = role_config.readonly or role_config.role in READONLY_ROLES
+        if effective_readonly and not caps.readonly_enforcement:
+            return (
+                False,
+                ErrorCategory.UNSUPPORTED_CAPABILITY,
+                PauseSource.ANOMALY,
+                "Read-only role requires adapter readonly_enforcement capability",
+                {},
+            )
+        if dispatch_kind == DispatchKind.RESUME and not caps.session_resume:
+            return (
+                False,
+                ErrorCategory.UNSUPPORTED_CAPABILITY,
+                PauseSource.ANOMALY,
+                f"Provider {role_config.provider} does not support session_resume",
+                {},
             )
         return True, ErrorCategory.NONE, PauseSource.NONE, "ok", evidence
 

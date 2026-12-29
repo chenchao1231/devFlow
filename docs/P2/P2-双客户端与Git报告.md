@@ -1,6 +1,6 @@
 # AI DevFlow V1.0 · P2 双客户端与 Git 验证报告
 
-**结论：P2 经独立代码评审整改复测通过。** 2026-12-29 针对基于提交 `7d13abe` 的评审所提出的 **9 项 S0 与 2 项 S1** 全部完成整改，将 `p2_runner.py` 完整接入 P1 `DevFlowController` 调度与质量门槛，并通过全部 68 项仓库单元测试、评审方 19 项定向回归脚本以及一次全程由控制器驱动的真实隔离双客户端联调。脱敏证据见 [P2-evidence.json](./P2-evidence.json)。
+**结论：P2 经两轮独立代码评审整改复测通过。** 2026-12-29 先后修复首轮 9 项 S0 + 2 项 S1（提交 `a77d81e`）以及复审 R01～R07 共 4 项 S0 + 3 项 S1。通过仓库全部 **69** 项单元测试、首轮 19 项回归脚本、复审 10 项边界脚本以及控制器驱动的真实隔离双客户端联调。脱敏证据见 [P2-evidence.json](./P2-evidence.json)。
 
 [实施说明](./plan.md) · [脱敏实测证据](./P2-evidence.json) · [需求书](../01-AI-DevFlow-V1.0-需求书.md) · [开发计划书](../02-AI-DevFlow-V1.0-开发计划书.md)
 
@@ -20,21 +20,31 @@
 | S1-01 | `AdapterCapabilities` 新增 `model_reasoning_efforts` 逐模型校验强度组合；`CodexAdapter` / `AgyAdapter` 与控制器联动拒绝不支持的模型+档位组合 | ✅ 通过 |
 | S1-02 | `GitWorkspace.dirty_files()` / `diff_from()` 改用 `-z` NUL 分隔输出并正确解析 UTF-8 中文路径及重命名两端 | ✅ `结果.txt` 精确还原 |
 
-## 2. 真实双端联调证据（控制器驱动）
+## 2. 复审整改汇总（R01～R07，基于 `0010bb4`）
 
-- **运行标识**：`run_token=p2-20261229T065104Z-2d07985c`，隔离仓库 `remote_count=0`，专用本地分支 `devflow/p2-safe-divide`
+| 编号 | 整改要点 | 复测结果 |
+| --- | --- | --- |
+| R01 | `_VerifiedDevAdapter` 在执行测试和规范化之前严格校验原始开发输出（`schema_version`、`stage_id`、`status`、`summary` 与声明文件集合 = 实际 Git 差异），并单独导出 `raw_developer_report` | ✅ 错误阶段/版本/文件均拒绝且不提交 |
+| R02 | `_VerifiedDevAdapter.cancel()` 维护运行级取消状态并在测试前后及提交前三重核查；测试/收尾期间停止诚实返回 `termination_confirmed=False`，杜绝孤立 Git 提交 | ✅ 停止后 `HEAD == base` 且 `candidates=0` |
+| R03 | 即使复用指定 `store_dir`，每次运行仍创建独立 `run_token` 子目录并写入 `latest.json` 指针，不覆盖历史记录 | ✅ 连续两次复用 `store_dir` 均通过 |
+| R04 | `CodexAdapter` 追踪 `command_execution` 成功/失败/拒绝次数；若评审所有尝试读取均失败，标记 `required_step_denied=True` 与 `REQUIRED_STEP_DENIED` | ✅ 通过 |
+| R05 | `AgyAdapter` 与 `CodexAdapter` 对已声明但缺少有效数值的额度窗口统一返回 `quota_status="unknown"` | ✅ 两端均阻断 |
+| R06 | `DevFlowController._check_dispatch_eligibility()` 调整为先执行 `check_auth()` 刷新账号能力快照，再调用 `get_capabilities()` 核验模型与档位 | ✅ 当轮即拦截被移除模型 |
+| R07 | `GitWorkspace.commit_checkpoint()` 按 `git status -z` 仅暂存存在未暂存/未跟踪改动的文件，保留已暂存重命名/删除（如 `git mv app.py 模块.py`） | ✅ 提交树与测试树完全一致 |
+
+## 3. 真实双端联调证据（控制器驱动）
+
+- **运行标识**：`run_token=p2-20261229T070921Z-3ea70962`，持久化目录 `.devflow/p2-runs/p2-20261229T070921Z-3ea70962/`（`latest.json` 指针已写入），隔离仓库 `remote_count=0`，专用本地分支 `devflow/p2-safe-divide`
 - **提交与树指纹**：
-  - `base_commit`: `c8ef60d3a742b5c9f1987a7b73268b987604c588`
-  - `candidate_commit`: `f63c35071b96ae7f697bb432c82e5653d90b6448`（父提交 = 基准提交）
-  - `tested_tree_id`: `808f9fec609c3ebe674bc3d2153294002aa1508a`（测试前、测试后、暂存区与最终提交树一致）
-- **开发者运行**：Antigravity `1.6.4` (`gemini-4-neon-high`, `high`) — `run-93f1420ec760` / `sess-b2ab095170c8` / `result.SUCCESS` / 证据 `ev-78ae527a8307` / 保护文件未变
-- **批准测试**：`unit-safe-divide`（`python -B -m unittest test_calculator.py -v`）→ `passed`（绑定 `ev-78ae527a8307`）
-- **评审者运行**：Codex `0.171.0` (`gpt-6.3-astra`, `high`, 只读沙箱) — `run-3be8ad518784` / `sess-f27dee6c9037` / `turn.completed` / 证据 `ev-00b141065688` / `HEAD` 未变 / 工作区干净 / `AC-01=passed` / `verdict=pass`
-- **控制器最终判定**：`controller_stage_status = PASSED`，`controller_current_step = VERDICT_COMMITTED`，`controller_decision = PASSED`，`role_sessions_isolated = true`
-- **负向验证**：不支持模型调用前阻断、工作区别名同锁键、脏目录 `user_note.tmp` 拦截均通过。
+  - `base_commit`: `84d1a64e87cb2c717af90d45786a4b3c5f665230`
+  - `candidate_commit`: `25b230e6d37aec864df88f44c9ecbf5c6795fa61`（父提交 = 基准提交）
+  - `tested_tree_id`: `808f9fec609c3ebe674bc3d2153294002aa1508a`（与前轮重放树完全一致）
+- **开发者运行**：Antigravity `1.6.4` (`gemini-4-neon-high`, `high`) — `run-3ff62d5c8c34` / `ev-4853ce5ac400` / `raw_developer_report` 已独立保存
+- **评审者运行**：Codex `0.171.0` (`gpt-6.3-astra`, `high`, 只读沙箱) — `run-66d57215e5a8` / `ev-514e959921b0` / `controller_decision=PASSED` / `role_sessions_isolated=true`
+- **控制器最终判定**：`controller_stage_status = PASSED`，`controller_current_step = VERDICT_COMMITTED`
 
-## 3. 复测命令与结果
+## 4. 复测命令与结果
 
-- `python -B -m unittest discover -s tests -v`：**68 / 68 通过**（含新增 `tests/test_p2_review_regressions.py`）
-- `python -B review_p2_7d13abe.py`（评审方 19 项定向回归脚本）：**19 / 19 通过（32.639s）**
-- 持久化证据校验：重开 `.devflow/p2-latest/p2.db`，`ev-78ae527a8307` 与 `ev-00b141065688` 存在且 `verify() == True`。
+- `python -B -m unittest discover -s tests -v`：**69 / 69 通过**（含 R01～R07 永久回归用例）
+- `python -B review_p2_7d13abe.py`（首轮 19 项回归）：**19 / 19 通过（71.031s）**
+- `python -B recheck_0010bb4.py`（复审 10 项边界）：**10 / 10 通过（16.450s）**

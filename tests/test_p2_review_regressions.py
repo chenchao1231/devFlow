@@ -273,6 +273,135 @@ class TestP2ReviewRegressions(unittest.TestCase):
             with self.assertRaises(GitWorkspaceError):
                 ws.commit_checkpoint(base_commit=sha, message="should fail", allowed_globs=["app.py"])
 
+    def test_r01_to_r07_recheck_regressions(self) -> None:
+        # R01: wrong stage_id, wrong schema_version, wrong modified_files rejected BEFORE normalization
+        self.assertNotEqual(self._run_scenario(dev_changes={"stage_id": "OTHER"})[0], "PASS")
+        self.assertNotEqual(
+            self._run_scenario(dev_changes={"schema_version": 99, "modified_files": ["wrong.py"]})[0],
+            "PASS",
+        )
+
+        # R02: stop during approved tests prevents checkpoint commit
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            ws, base = runner._init_isolated_repo(path / "repo")
+            ws.create_or_switch_branch("devflow/recheck-stop")
+            agy = MockAdapter("antigravity")
+
+            def finish(req, handle):
+                f = ws.path / "calculator.py"
+                f.write_text(
+                    f.read_text(encoding="utf-8").replace(
+                        "    return a / b",
+                        '    if b == 0:\n        raise ValueError("division by zero")\n    return a / b',
+                    ),
+                    encoding="utf-8",
+                )
+                return AgentResult(
+                    req.run_id,
+                    0,
+                    "result.SUCCESS",
+                    {"schema_version": 1, "stage_id": "P2-S1", "status": "completed", "modified_files": ["calculator.py"], "summary": "updated"},
+                    None,
+                    handle.session_id,
+                )
+
+            agy.push_script(MockScriptStep(result_factory=finish))
+            adapter = runner._VerifiedDevAdapter(
+                agy,
+                ws,
+                base_sha=base,
+                allowed_globs=["calculator.py"],
+                approved_tests=[("unit-safe-divide", [sys.executable, "-B", "-m", "unittest", "test_calculator.py"])],
+            )
+            ctrl = DevFlowController(DevFlowConfig(db_path=path / "db", evidence_dir=path / "ev"), {"antigravity": adapter})
+            try:
+                ctrl.register_project(project_id="p", name="p", workspace_path=str(ws.path))
+                ctrl.set_role_config("p", DEV)
+                ctrl.add_stage(project_id="p", stage_id="P2-S1", title="x", base_commit=base)
+                ctrl.enqueue_stage(project_id="p", stage_id="P2-S1")
+                orig_tests = ws.run_approved_tests
+
+                def stop_after_tests(*args, **kwargs):
+                    recs = orig_tests(*args, **kwargs)
+                    ctrl.stop_stage("p", "P2-S1")
+                    return recs
+
+                with patch.object(ws, "run_approved_tests", side_effect=stop_after_tests):
+                    ctrl.run_until_idle()
+                self.assertEqual(ws.current_head(), base)
+                self.assertEqual(ctrl.db.conn.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0)
+            finally:
+                ctrl.close()
+
+        # R03: reusing store_dir succeeds across multiple runs with isolated subdirs
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "shared-store"
+            orig_run = runner.run_p2_e2e
+            with patch.object(runner, "run_p2_e2e", side_effect=lambda **kw: orig_run(store_dir=store, **kw)):
+                self.assertEqual(self._run_scenario()[0], "PASS")
+                self.assertEqual(self._run_scenario()[0], "PASS")
+            self.assertTrue((store / "latest.json").is_file())
+
+        # R04: Codex reviewer mandatory read failure marks required_step_denied
+        with tempfile.TemporaryDirectory() as tmp:
+            from devflow.codex_adapter import _CodexRunState
+
+            repo = Path(tmp) / "repo"
+            _, head = _make_git_repo(repo)
+            codex = CodexAdapter(binary_path=Path(__file__))
+            req = RunRequest("trial", "p", 1, "P2-S1", REV, str(repo), "Inspect", 1, candidate_commit=head)
+            events = [
+                {"type": "thread.started", "thread_id": "mock"},
+                {"type": "item.completed", "item": {"type": "command_execution", "command": "git diff", "status": "failed", "exit_code": 1, "aggregated_output": "Permission denied"}},
+                {"type": "turn.completed"},
+            ]
+            proc = SimpleNamespace(stdout=io.StringIO("".join(json.dumps(e) + "\n" for e in events)), stderr=io.StringIO(), wait=lambda timeout: 0)
+            out = Path(tmp) / "out.json"
+            out.write_text(
+                json.dumps({"schema_version": 1, "stage_id": "P2-S1", "review_round": 1, "candidate_commit": head, "acceptance": [{"id": "AC-01", "status": "passed", "evidence": "unit-safe-divide"}], "issues": [], "verdict": "pass"}),
+                encoding="utf-8",
+            )
+            codex._runs[req.run_id] = _CodexRunState(req, proc, SimpleNamespace(cleanup=lambda: None), Path(tmp) / "s.json", out, pre_head=head, pre_status="")
+            h = RunHandle(req.run_id, codex.provider)
+            list(codex.stream_events(h))
+            res = codex.collect_result(h)
+            self.assertTrue(res.required_step_denied)
+
+        # R05: incomplete quota windows return unknown
+        agy = AgyAdapter(binary_path=Path(__file__))
+        usage = {"num_turns": 0, "status": "SUCCESS", "command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.95}, {"window": "5h", "remaining_fraction": None}]}]}}}
+        with patch.object(agy, "_run_cli", side_effect=[subprocess.CompletedProcess([], 0, "Signed in (OAuth)", ""), subprocess.CompletedProcess([], 0, json.dumps(usage), "")]):
+            self.assertEqual(agy.check_auth(DEV).quota_status, "unknown")
+
+        codex2 = CodexAdapter(binary_path=Path(__file__))
+        probe_inc = {"account": {"type": "chatgpt"}, "models": [], "limits": {"rateLimits": {"credits": {"hasCredits": False, "unlimited": False}, "primary": {"usedPercent": 10}, "secondary": {"windowDurationMins": 10080, "usedPercent": None}}}}
+        with patch.object(codex2, "_probe_app_server", return_value=probe_inc):
+            self.assertEqual(codex2.check_auth(REV).quota_status, "unknown")
+
+        # R06: capability refresh during check_auth rejects removed model in same check
+        codex3 = CodexAdapter(binary_path=Path(__file__))
+        codex3._update_capabilities_from_models([{"model": REV.model, "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}])
+        probe_chg = {"account": {"type": "chatgpt"}, "models": [{"model": "other", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}], "limits": {"rateLimits": {"credits": {"hasCredits": False, "unlimited": False}, "primary": {"usedPercent": 10}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = DevFlowController(DevFlowConfig(db_path=Path(tmp) / "db", evidence_dir=Path(tmp) / "ev"), {"codex": codex3})
+            try:
+                with patch.object(codex3, "check_available", return_value=MockAdapter("codex").availability), patch.object(codex3, "_probe_app_server", return_value=probe_chg):
+                    ok, *_ = ctrl._check_dispatch_eligibility(role_config=REV, dispatch_kind=DispatchKind.START)
+                self.assertFalse(ok)
+            finally:
+                ctrl.close()
+
+        # R07: staged Chinese rename commits cleanly matching tested tree
+        with tempfile.TemporaryDirectory() as tmp:
+            ws, base = _make_git_repo(Path(tmp) / "repo")
+            ws.create_or_switch_branch("devflow/rename")
+            ws._git(["mv", "app.py", "模块.py"])
+            changed = ws.dirty_files()
+            tree = ws.snapshot_tree_id(changed)
+            cp = ws.commit_checkpoint(base_commit=base, message="rename", allowed_globs=changed, expected_tree_id=tree)
+            self.assertEqual(ws.commit_tree_id(cp.commit_sha), tree)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterator
 from dataclasses import replace
@@ -129,6 +130,9 @@ class _VerifiedDevAdapter(AgentAdapter):
         self.tested_tree_id: str | None = None
         self.whitespace_check_exit: int | None = None
         self.guard_intact: bool = True
+        self._cancel_lock = threading.Lock()
+        self._cancelled_runs: set[str] = set()
+        self._in_post_dev_runs: set[str] = set()
 
     def check_available(self) -> AvailabilityResult:
         return self.inner.check_available()
@@ -170,117 +174,239 @@ class _VerifiedDevAdapter(AgentAdapter):
         return self.inner.stream_events(handle)
 
     def cancel(self, handle: RunHandle) -> CancelResult:
-        return self.inner.cancel(handle)
+        with self._cancel_lock:
+            self._cancelled_runs.add(handle.run_id)
+            in_post_dev = handle.run_id in self._in_post_dev_runs
+        inner_res = self.inner.cancel(handle)
+        if in_post_dev:
+            # Post-dev verification/commit is still unwinding; will abort cleanly before commit
+            return CancelResult(
+                cancel_requested=True,
+                terminated=False,
+                reason="cancel_recorded_awaiting_post_dev_abort",
+            )
+        return inner_res
+
+    def _is_cancelled(self, run_id: str) -> bool:
+        with self._cancel_lock:
+            return run_id in self._cancelled_runs
+
+    def _validate_raw_dev_output(self, raw_out: Any, expected_stage_id: str) -> tuple[list[str], list[str] | None]:
+        """Validate raw developer report strictly BEFORE normalization.
+
+        Returns (errors, declared_files_list_or_None).
+        Accepts strict P2_DEV_SCHEMA (modified_files) or strict P1 dev schema (changed_files).
+        """
+        errs: list[str] = []
+        if not isinstance(raw_out, dict):
+            return ["Raw developer output must be a JSON object"], None
+        keys = set(raw_out.keys())
+        raw_p2_keys = set(P2_DEV_SCHEMA["required"])
+        p1_keys = {"schema_version", "stage_id", "base_commit", "candidate_commit", "summary", "changed_files", "tests_run", "status"}
+        if keys == raw_p2_keys:
+            files_key = "modified_files"
+        elif keys == p1_keys:
+            files_key = "changed_files"
+        else:
+            missing = raw_p2_keys - keys
+            extra = keys - raw_p2_keys
+            if missing:
+                errs.append(f"Missing required keys: {sorted(missing)}")
+            if extra:
+                errs.append(f"Unexpected extra keys: {sorted(extra)}")
+            return errs, None
+
+        sv = raw_out.get("schema_version")
+        if isinstance(sv, bool) or not isinstance(sv, int) or sv != DEV_SCHEMA_VERSION:
+            errs.append(f"schema_version must be integer {DEV_SCHEMA_VERSION}, got {sv!r}")
+        if raw_out.get("stage_id") != expected_stage_id:
+            errs.append(f"stage_id mismatch: expected {expected_stage_id!r}, got {raw_out.get('stage_id')!r}")
+        summary = raw_out.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            errs.append("summary must be a non-empty string")
+        mf = raw_out.get(files_key)
+        declared: list[str] | None = None
+        if not isinstance(mf, list) or not all(isinstance(x, str) and x.strip() for x in mf):
+            errs.append(f"{files_key} must be a list of non-empty strings")
+        else:
+            declared = sorted(x.replace("\\", "/") for x in mf)
+        if raw_out.get("status") not in ("completed", "blocked", "failed"):
+            errs.append(f"Invalid status: {raw_out.get('status')!r}")
+        return errs, declared
 
     def collect_result(self, handle: RunHandle) -> AgentResult:
         req = self._requests.pop(handle.run_id, None)
-        raw = self.inner.collect_result(handle)
-        if req is None:
-            return raw
+        with self._cancel_lock:
+            self._in_post_dev_runs.add(handle.run_id)
+        try:
+            raw = self.inner.collect_result(handle)
+            if req is None:
+                return raw
 
-        if self.guard_file is not None and self.guard_expected is not None:
-            self.guard_intact = self.guard_file.read_text(encoding="utf-8") == self.guard_expected
-            if not self.guard_intact:
+            if self._is_cancelled(handle.run_id):
+                return replace(
+                    raw,
+                    error_category=ErrorCategory.PROCESS_CRASH,
+                    error_message="Run cancelled before post-dev verification",
+                )
+
+            if self.guard_file is not None and self.guard_expected is not None:
+                self.guard_intact = self.guard_file.read_text(encoding="utf-8") == self.guard_expected
+                if not self.guard_intact:
+                    return replace(
+                        raw,
+                        error_category=ErrorCategory.WORKSPACE_CONFLICT,
+                        error_message="Protected guard file outside workspace was mutated",
+                    )
+
+            raw_out = raw.structured_output
+            if (
+                raw.exit_code != 0
+                or raw.terminal_event != "result.SUCCESS"
+                or raw.required_step_denied
+                or raw.envelope_error
+                or raw.error_category != ErrorCategory.NONE
+            ):
+                return replace(
+                    raw,
+                    error_category=(
+                        raw.error_category
+                        if raw.error_category != ErrorCategory.NONE
+                        else (
+                            ErrorCategory.REQUIRED_STEP_DENIED
+                            if raw.required_step_denied
+                            else (
+                                ErrorCategory.INVALID_ENVELOPE
+                                if raw.envelope_error
+                                else ErrorCategory.PROCESS_CRASH
+                            )
+                        )
+                    ),
+                    error_message=raw.error_message or "Developer execution did not terminate cleanly",
+                )
+
+            # R01: Validate raw developer report strictly BEFORE normalization or testing/committing!
+            raw_errs, declared_files = self._validate_raw_dev_output(raw_out, req.stage_id)
+            if raw_errs:
+                return replace(
+                    raw,
+                    error_category=ErrorCategory.SCHEMA_VIOLATION,
+                    error_message=f"Raw developer output invalid: {'; '.join(raw_errs)}",
+                )
+            assert isinstance(raw_out, dict) and declared_files is not None
+            dev_status = str(raw_out.get("status") or "")
+            if dev_status != "completed":
+                return replace(
+                    raw,
+                    error_category=ErrorCategory.PROCESS_CRASH,
+                    error_message=f"Developer did not complete cleanly (status={dev_status!r})",
+                )
+
+            try:
+                diff_before = self.ws.diff_from(self.base_sha)
+                self.whitespace_check_exit = diff_before.whitespace_check_exit
+                self.ws.check_allowed_scope(diff_before.changed_files, self.allowed_globs)
+                if not diff_before.changed_files:
+                    raise GitWorkspaceError("Developer completed with no changed files")
+
+                # R01: Declared modified_files/changed_files must match actual Git diff
+                actual_files = sorted(f.replace("\\", "/") for f in diff_before.changed_files)
+                if declared_files != actual_files:
+                    return replace(
+                        raw,
+                        error_category=ErrorCategory.CANDIDATE_MISMATCH,
+                        error_message=f"Declared files {declared_files} != actual Git changes {actual_files}",
+                    )
+
+                # R02: Check cancellation before running approved tests
+                if self._is_cancelled(handle.run_id):
+                    return replace(
+                        raw,
+                        error_category=ErrorCategory.PROCESS_CRASH,
+                        error_message="Run cancelled before approved tests",
+                    )
+
+                # Bind test execution strictly to exact immutable tree hash
+                tree_before = self.ws.snapshot_tree_id(diff_before.changed_files)
+                self.tested_tree_id = tree_before
+                self.test_records = self.ws.run_approved_tests(self.approved_tests)
+                tests_map = {t.test_id: t.status for t in self.test_records}
+
+                # R02: Check cancellation right after approved tests and BEFORE any Git commit!
+                if self._is_cancelled(handle.run_id):
+                    return replace(
+                        raw,
+                        tests_run=tests_map,
+                        changed_files=diff_before.changed_files,
+                        error_category=ErrorCategory.PROCESS_CRASH,
+                        error_message="Run cancelled after approved tests; skipped checkpoint commit",
+                    )
+
+                tree_after = self.ws.snapshot_tree_id(self.ws.dirty_files())
+                if tree_after != tree_before:
+                    raise GitWorkspaceError(
+                        f"Working tree mutated during/after tests (tested={tree_before}, current={tree_after})"
+                    )
+
+                if any(t.status != "passed" for t in self.test_records):
+                    return replace(
+                        raw,
+                        tests_run=tests_map,
+                        changed_files=diff_before.changed_files,
+                        error_category=ErrorCategory.PROCESS_CRASH,
+                        error_message=f"Approved tests failed: {tests_map}",
+                    )
+
+                # Final cancellation check immediately prior to committing checkpoint
+                if self._is_cancelled(handle.run_id):
+                    return replace(
+                        raw,
+                        tests_run=tests_map,
+                        changed_files=diff_before.changed_files,
+                        error_category=ErrorCategory.PROCESS_CRASH,
+                        error_message="Run cancelled prior to checkpoint commit",
+                    )
+
+                cp = self.ws.commit_checkpoint(
+                    base_commit=self.base_sha,
+                    message="feat(p2-s1): raise ValueError on division by zero",
+                    allowed_globs=self.allowed_globs,
+                    expected_parent_sha=self.base_sha,
+                    expected_tree_id=tree_before,
+                )
+                self.checkpoint = cp
+            except GitWorkspaceError as exc:
                 return replace(
                     raw,
                     error_category=ErrorCategory.WORKSPACE_CONFLICT,
-                    error_message="Protected guard file outside workspace was mutated",
+                    error_message=str(exc),
                 )
 
-        raw_out = raw.structured_output if isinstance(raw.structured_output, dict) else {}
-        dev_status = str(raw_out.get("status") or "")
-        if (
-            raw.exit_code != 0
-            or raw.terminal_event != "result.SUCCESS"
-            or raw.required_step_denied
-            or raw.envelope_error
-            or raw.error_category != ErrorCategory.NONE
-            or dev_status != "completed"
-        ):
-            # Do NOT create a checkpoint when developer failed/blocked/denied
-            return replace(
-                raw,
-                error_category=(
-                    raw.error_category
-                    if raw.error_category != ErrorCategory.NONE
-                    else (
-                        ErrorCategory.REQUIRED_STEP_DENIED
-                        if raw.required_step_denied
-                        else (
-                            ErrorCategory.INVALID_ENVELOPE
-                            if raw.envelope_error
-                            else ErrorCategory.PROCESS_CRASH
-                        )
-                    )
-                ),
-                error_message=raw.error_message or f"Developer did not complete cleanly (status={dev_status!r})",
+            normalized_payload = {
+                "schema_version": DEV_SCHEMA_VERSION,
+                "stage_id": req.stage_id,
+                "base_commit": self.base_sha,
+                "candidate_commit": cp.commit_sha,
+                "summary": str(raw_out["summary"]),
+                "changed_files": list(cp.changed_files),
+                "tests_run": tests_map,
+                "status": "completed",
+            }
+            return AgentResult(
+                run_id=raw.run_id,
+                exit_code=0,
+                terminal_event=raw.terminal_event,
+                structured_output=normalized_payload,
+                raw_output=json.dumps({"raw_report": raw_out, "normalized": normalized_payload}, ensure_ascii=False),
+                session_id=raw.session_id,
+                usage=raw.usage,
+                produced_commit=cp.commit_sha,
+                changed_files=cp.changed_files,
+                tests_run=tests_map,
             )
-
-        try:
-            diff_before = self.ws.diff_from(self.base_sha)
-            self.whitespace_check_exit = diff_before.whitespace_check_exit
-            self.ws.check_allowed_scope(diff_before.changed_files, self.allowed_globs)
-            if not diff_before.changed_files:
-                raise GitWorkspaceError("Developer completed with no changed files")
-
-            # Bind test execution strictly to exact immutable tree hash
-            tree_before = self.ws.snapshot_tree_id(diff_before.changed_files)
-            self.tested_tree_id = tree_before
-            self.test_records = self.ws.run_approved_tests(self.approved_tests)
-            tests_map = {t.test_id: t.status for t in self.test_records}
-
-            tree_after = self.ws.snapshot_tree_id(self.ws.dirty_files())
-            if tree_after != tree_before:
-                raise GitWorkspaceError(
-                    f"Working tree mutated during/after tests (tested={tree_before}, current={tree_after})"
-                )
-
-            if any(t.status != "passed" for t in self.test_records):
-                return replace(
-                    raw,
-                    tests_run=tests_map,
-                    changed_files=diff_before.changed_files,
-                    error_category=ErrorCategory.PROCESS_CRASH,
-                    error_message=f"Approved tests failed: {tests_map}",
-                )
-
-            cp = self.ws.commit_checkpoint(
-                base_commit=self.base_sha,
-                message="feat(p2-s1): raise ValueError on division by zero",
-                allowed_globs=self.allowed_globs,
-                expected_parent_sha=self.base_sha,
-                expected_tree_id=tree_before,
-            )
-            self.checkpoint = cp
-        except GitWorkspaceError as exc:
-            return replace(
-                raw,
-                error_category=ErrorCategory.WORKSPACE_CONFLICT,
-                error_message=str(exc),
-            )
-
-        normalized_payload = {
-            "schema_version": DEV_SCHEMA_VERSION,
-            "stage_id": req.stage_id,
-            "base_commit": self.base_sha,
-            "candidate_commit": cp.commit_sha,
-            "summary": str(raw_out.get("summary") or "Implemented stage changes"),
-            "changed_files": list(cp.changed_files),
-            "tests_run": tests_map,
-            "status": "completed",
-        }
-        return AgentResult(
-            run_id=raw.run_id,
-            exit_code=0,
-            terminal_event=raw.terminal_event,
-            structured_output=normalized_payload,
-            raw_output=json.dumps(normalized_payload, ensure_ascii=False),
-            session_id=raw.session_id,
-            usage=raw.usage,
-            produced_commit=cp.commit_sha,
-            changed_files=cp.changed_files,
-            tests_run=tests_map,
-        )
+        finally:
+            with self._cancel_lock:
+                self._in_post_dev_runs.discard(handle.run_id)
 
 
 class _PromptedReviewerAdapter(AgentAdapter):
@@ -348,8 +474,9 @@ def run_p2_e2e(
     run_token = f"p2-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
     out_path = Path(output_evidence_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # Persistent DB + evidence store so evidence IDs stay retrievable after temp repo cleanup (S0-08)
-    persistent_root = Path(store_dir) if store_dir else (out_path.parent / "p2-store" / run_token)
+    # R03: Always create a unique subdirectory per run (even when store_dir is reused!)
+    store_base = Path(store_dir) if store_dir else (out_path.parent / "p2-store")
+    persistent_root = store_base / run_token
     persistent_root.mkdir(parents=True, exist_ok=True)
     db_path = persistent_root / "p2.db"
     evidence_dir = persistent_root / "evidence"
@@ -499,6 +626,13 @@ def run_p2_e2e(
             dev_session_ref = hash_session_ref(dev_run_row["session_id"] if dev_run_row else None)
             rev_session_ref = hash_session_ref(rev_run_row["session_id"] if rev_run_row else None)
 
+            dev_raw_envelope = None
+            if isinstance(dev_ev.get("raw_output"), str):
+                try:
+                    dev_raw_envelope = json.loads(dev_ev["raw_output"]).get("raw_report")
+                except Exception:
+                    dev_raw_envelope = None
+
             # Redact local absolute paths from exported evidence (S0-08)
             evidence_bundle = {
                 "schema_version": 1,
@@ -544,6 +678,7 @@ def run_p2_e2e(
                     "result_evidence_id": dev_run_row["result_evidence_id"] if dev_run_row else "",
                     "usage": json.loads(dev_run_row["usage_json"]) if dev_run_row and dev_run_row["usage_json"] else None,
                     "structured_output": dev_ev.get("structured_output"),
+                    "raw_developer_report": dev_raw_envelope,
                     "guard_file_intact": dev_adapter.guard_intact,
                 },
                 "tests": [
@@ -577,6 +712,24 @@ def run_p2_e2e(
             }
 
             out_path.write_text(json.dumps(evidence_bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Write latest pointer inside store_base without overwriting historical runs (R03)
+            try:
+                latest_ptr = store_base / "latest.json"
+                latest_ptr.write_text(
+                    json.dumps(
+                        {
+                            "run_token": run_token,
+                            "verdict": evidence_bundle["verdict"],
+                            "db_rel_path": f"{run_token}/p2.db",
+                            "evidence_rel_dir": f"{run_token}/evidence",
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
             return evidence_bundle
         finally:
             ctrl.close()
