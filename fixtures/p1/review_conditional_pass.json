@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "stage_id": "P2",
+  "candidate_commit": "2222222222222222222222222222222222222222",
+  "review_round": 2,
+  "acceptance": [
+    {
+      "id": "AC-01",
+      "status": "passed",
+      "evidence": "test-17"
+    }
+  ],
+  "issues": [
+    {
+      "id": "P2-002",
+      "severity": "S1",
+      "status": "open",
+      "file": "src/export.py",
+      "line": 58,
+      "impact": "空结果提示文案缺少导出格式说明",
+      "evidence": "case-09",
+      "fix": "在提示语中补充目标格式名称"
+    }
+  ],
+  "verdict": "conditional_pass"
+}

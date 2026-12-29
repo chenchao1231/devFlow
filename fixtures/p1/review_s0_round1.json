@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "stage_id": "P2",
+  "candidate_commit": "1111111111111111111111111111111111111111",
+  "review_round": 1,
+  "acceptance": [
+    {
+      "id": "AC-01",
+      "status": "failed",
+      "evidence": "test-17"
+    }
+  ],
+  "issues": [
+    {
+      "id": "P2-001",
+      "severity": "S0",
+      "status": "open",
+      "file": "src/export.py",
+      "line": 42,
+      "impact": "空结果导出时抛出未捕获异常",
+      "evidence": "case-08",
+      "fix": "为零条记录返回空列表并给出明确提示"
+    }
+  ],
+  "verdict": "remediate"
+}
