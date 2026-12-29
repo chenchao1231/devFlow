@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import threading
 import uuid
@@ -348,6 +347,16 @@ class DevFlowController:
             ).fetchone()
             if not stage:
                 raise KeyError(f"Unknown stage: {project_id}/{stage_id}")
+
+            # Manual continue, quota notifications and recovery may race with
+            # different dedupe keys but refer to the same pending work.
+            if conn.execute(
+                """SELECT 1 FROM queue_items
+                   WHERE project_id = ? AND plan_version = ? AND stage_id = ?
+                     AND role = ? AND status = 'queued'""",
+                (project_id, plan_version, stage_id, role),
+            ).fetchone():
+                return None
 
             key = dedupe_key or f"{project_id}:{plan_version}:{stage_id}:{role}:{dispatch_kind.value}:{stage['review_round']}:{stage['remediation_count']}:{uuid.uuid4().hex[:6]}"
             now = utc_now_iso()
@@ -756,51 +765,46 @@ class DevFlowController:
     # Execute a Dispatched Run
     # ------------------------------------------------------------------
 
-    def _abort_if_cancelled_or_paused(self, dispatched: DispatchedRun) -> dict[str, Any] | None:
-        with self._lock, self.db.transaction() as conn:
-            run_row = conn.execute(
-                "SELECT status, cancel_requested FROM runs WHERE run_id = ?", (dispatched.run_id,)
-            ).fetchone()
-            st_row = conn.execute(
-                "SELECT pause_source, current_step FROM stages WHERE project_id = ? AND plan_version = ? AND stage_id = ?",
-                (dispatched.project_id, dispatched.plan_version, dispatched.stage_id),
-            ).fetchone()
-            cancelled = (
-                run_row is None
-                or run_row["status"] == RunStatus.CANCELLED.value
-                or int(run_row["cancel_requested"]) == 1
-                or (
-                    st_row is not None
-                    and (
-                        st_row["pause_source"] == PauseSource.USER.value
-                        or st_row["current_step"] in (StageStep.USER_PAUSED.value, StageStep.USER_STOPPED.value)
-                    )
-                )
-            )
-            if not cancelled:
+    def _check_reservation_in_tx(self, conn: Any, dispatched: DispatchedRun) -> dict[str, Any] | None:
+        """Consume only the current STARTING reservation, never a replay or another run's lock."""
+        row = conn.execute(
+            """
+            SELECT s.active_run_id, p.workspace_key, p.workspace_raw, r.cancel_requested
+            FROM runs r
+            JOIN stages s USING (project_id, plan_version, stage_id)
+            JOIN projects p ON p.project_id = r.project_id
+            WHERE r.run_id = ? AND r.status = ?
+            """,
+            (dispatched.run_id, RunStatus.STARTING.value),
+        ).fetchone()
+        ignored = {"run_id": dispatched.run_id, "stage_id": dispatched.stage_id,
+                   "outcome": "cancelled_before_call"}
+        if row is None:
+            return ignored
+
+        now = utc_now_iso()
+        if row["active_run_id"] == dispatched.run_id and not row["cancel_requested"]:
+            if (row["workspace_key"] == dispatched.workspace_key
+                    and normalize_workspace_key(row["workspace_raw"]) == dispatched.workspace_key
+                    and normalize_workspace_key(dispatched.workspace_raw) == dispatched.workspace_key):
                 return None
-            now = utc_now_iso()
-            conn.execute(
-                """
-                UPDATE runs
-                SET status = ?, cancel_requested = 1, termination_confirmed = 1, ended_at = COALESCE(ended_at, ?)
-                WHERE run_id = ?
-                """,
-                (RunStatus.CANCELLED.value, now, dispatched.run_id),
+            self._pause_stage_in_tx(
+                conn, project_id=dispatched.project_id, plan_version=dispatched.plan_version,
+                stage_id=dispatched.stage_id, step=StageStep.ANOMALY_PAUSED,
+                pause_source=PauseSource.ANOMALY, reason="Workspace changed after reservation",
+                error_category=ErrorCategory.WORKSPACE_CONFLICT, restricted_role=dispatched.role,
             )
-            conn.execute(
-                "UPDATE queue_items SET status = 'cancelled', updated_at = ? WHERE queue_id = ?",
-                (now, dispatched.queue_id),
-            )
-            conn.execute(
-                "DELETE FROM workspace_locks WHERE workspace_key = ? AND run_id = ?",
-                (dispatched.workspace_key, dispatched.run_id),
-            )
-            return {
-                "run_id": dispatched.run_id,
-                "stage_id": dispatched.stage_id,
-                "outcome": "cancelled_before_call",
-            }
+        conn.execute(
+            """UPDATE runs SET status = ?, cancel_requested = 1, termination_confirmed = 1,
+               ended_at = ? WHERE run_id = ?""",
+            (RunStatus.CANCELLED.value, now, dispatched.run_id),
+        )
+        conn.execute(
+            "UPDATE queue_items SET status = 'cancelled', updated_at = ? WHERE queue_id = ?",
+            (now, dispatched.queue_id),
+        )
+        conn.execute("DELETE FROM workspace_locks WHERE run_id = ?", (dispatched.run_id,))
+        return ignored
 
     def execute_dispatched_run(
         self,
@@ -808,9 +812,10 @@ class DevFlowController:
         *,
         stop_after_persist: bool = False,
     ) -> dict[str, Any]:
-        aborted = self._abort_if_cancelled_or_paused(dispatched)
-        if aborted is not None:
-            return aborted
+        with self._lock, self.db.transaction() as conn:
+            aborted = self._check_reservation_in_tx(conn, dispatched)
+            if aborted is not None:
+                return aborted
 
         try:
             ok, err_cat, pause_src, reason, evidence = self._check_dispatch_eligibility(
@@ -828,11 +833,6 @@ class DevFlowController:
             )
         if not ok:
             return self._block_before_call(dispatched, err_cat, pause_src, reason, evidence)
-
-        # Re-verify cancellation/pause right before launching the adapter
-        aborted = self._abort_if_cancelled_or_paused(dispatched)
-        if aborted is not None:
-            return aborted
 
         adapter = self.adapters[dispatched.role_config.provider]
         req = RunRequest(
@@ -853,8 +853,11 @@ class DevFlowController:
             resume_session_id=dispatched.resume_session_id,
         )
 
-        # Transition STARTING -> RUNNING
+        # Recheck ownership and claim the run in the same transaction after preflight.
         with self._lock, self.db.transaction() as conn:
+            aborted = self._check_reservation_in_tx(conn, dispatched)
+            if aborted is not None:
+                return aborted
             conn.execute(
                 "UPDATE runs SET status = ? WHERE run_id = ?",
                 (RunStatus.RUNNING.value, dispatched.run_id),
@@ -872,7 +875,47 @@ class DevFlowController:
                 (step, utc_now_iso(), dispatched.project_id, dispatched.plan_version, dispatched.stage_id),
             )
 
-        # Execute adapter outside DB lock so concurrent independent projects really overlap
+        try:
+            result, denied = self._run_adapter(dispatched, adapter, req)
+        except Exception as exc:
+            # Once start/resume has been attempted, an exception does not prove
+            # that the child process stopped. Keep its reservation until verified.
+            return self._mark_unconfirmed(dispatched, exc)
+
+        return self._finalize_run(
+            dispatched,
+            result,
+            saw_required_denied=denied or result.required_step_denied,
+            stop_after_persist=stop_after_persist,
+        )
+
+    def _mark_unconfirmed(self, dispatched: DispatchedRun, exc: Exception) -> dict[str, Any]:
+        category = ErrorCategory.TIMEOUT if isinstance(exc, TimeoutError) else ErrorCategory.PROCESS_CRASH
+        reason = f"Adapter outcome unknown ({type(exc).__name__}); verify process and workspace"
+        with self._lock, self.db.transaction() as conn:
+            conn.execute(
+                """UPDATE runs SET status = ?, error_category = ?, error_message = ?
+                   WHERE run_id = ? AND termination_confirmed = 0""",
+                (RunStatus.UNKNOWN.value, category.value, reason, dispatched.run_id),
+            )
+            if conn.execute("SELECT 1 FROM stages WHERE active_run_id = ?", (dispatched.run_id,)).fetchone():
+                self._pause_stage_in_tx(
+                    conn, project_id=dispatched.project_id, plan_version=dispatched.plan_version,
+                    stage_id=dispatched.stage_id, step=StageStep.ANOMALY_PAUSED,
+                    pause_source=PauseSource.ANOMALY, reason=reason,
+                    error_category=category, restricted_role=dispatched.role,
+                )
+            self._record_event(
+                project_id=dispatched.project_id, stage_id=dispatched.stage_id, role=dispatched.role,
+                run_id=dispatched.run_id, event_type="dispatch.unconfirmed", payload={"reason": reason},
+                dedupe_key=f"unconfirmed:{dispatched.run_id}",
+            )
+        return {"run_id": dispatched.run_id, "stage_id": dispatched.stage_id,
+                "outcome": "paused", "error_category": category.value, "reason": reason}
+
+    def _run_adapter(
+        self, dispatched: DispatchedRun, adapter: AgentAdapter, req: RunRequest
+    ) -> tuple[AgentResult, bool]:
         if dispatched.dispatch_kind == DispatchKind.RESUME and dispatched.resume_session_id:
             handle = adapter.resume(req, dispatched.resume_session_id)
         else:
@@ -884,6 +927,13 @@ class DevFlowController:
                 "UPDATE runs SET session_id = ?, pid = ? WHERE run_id = ?",
                 (handle.session_id, handle.pid, dispatched.run_id),
             )
+
+            # A stop may have arrived while start() was waiting for a handle.
+            row = self.db.conn.execute(
+                "SELECT cancel_requested FROM runs WHERE run_id = ?", (dispatched.run_id,)
+            ).fetchone()
+            if row["cancel_requested"]:
+                adapter.cancel(handle)
 
         saw_required_denied = False
         for ev in adapter.stream_events(handle):
@@ -906,12 +956,7 @@ class DevFlowController:
         with self._lock:
             self._active_handles.pop(dispatched.run_id, None)
 
-        return self._finalize_run(
-            dispatched,
-            result,
-            saw_required_denied=saw_required_denied or result.required_step_denied,
-            stop_after_persist=stop_after_persist,
-        )
+        return result, saw_required_denied
 
     def _block_before_call(
         self,
@@ -923,6 +968,10 @@ class DevFlowController:
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._lock, self.db.transaction() as conn:
+            aborted = self._check_reservation_in_tx(conn, dispatched)
+            if aborted is not None:
+                return aborted
+            reason = redact_text(reason)
             ev_id = self.evidence.put_json(
                 project_id=dispatched.project_id,
                 stage_id=dispatched.stage_id,
@@ -1013,7 +1062,6 @@ class DevFlowController:
             "produced_commit": result.produced_commit,
             "usage": result.usage,
         }
-        late_cancelled = False
         with self._lock, self.db.transaction() as conn:
             ev_id = self.evidence.put_json(
                 project_id=dispatched.project_id,
@@ -1027,18 +1075,13 @@ class DevFlowController:
                 "SELECT status, cancel_requested FROM runs WHERE run_id = ?", (dispatched.run_id,)
             ).fetchone()
             st_row = conn.execute(
-                "SELECT pause_source, current_step FROM stages WHERE project_id = ? AND plan_version = ? AND stage_id = ?",
+                "SELECT active_run_id FROM stages WHERE project_id = ? AND plan_version = ? AND stage_id = ?",
                 (dispatched.project_id, dispatched.plan_version, dispatched.stage_id),
             ).fetchone()
             late_cancelled = (
-                (run_row is not None and (run_row["status"] == RunStatus.CANCELLED.value or int(run_row["cancel_requested"]) == 1))
-                or (
-                    st_row is not None
-                    and (
-                        st_row["pause_source"] == PauseSource.USER.value
-                        or st_row["current_step"] in (StageStep.USER_PAUSED.value, StageStep.USER_STOPPED.value)
-                    )
-                )
+                run_row is None or run_row["status"] != RunStatus.RUNNING.value
+                or run_row["cancel_requested"] or st_row is None
+                or st_row["active_run_id"] != dispatched.run_id
             )
             run_status = (
                 RunStatus.CANCELLED.value
@@ -1186,6 +1229,28 @@ class DevFlowController:
             ),
         )
 
+    def _read_result(
+        self, project_id: str, plan_version: int, stage_id: str, run_id: str, evidence_id: str
+    ) -> dict[str, Any] | None:
+        try:
+            payload = self.evidence.read_json(evidence_id)
+            if (isinstance(payload, dict) and payload.get("run_id") == run_id
+                    and payload.get("project_id") == project_id and payload.get("stage_id") == stage_id):
+                return payload
+        except (OSError, ValueError):
+            pass
+        with self._lock, self.db.transaction() as conn:
+            if conn.execute(
+                "SELECT 1 FROM stages WHERE active_run_id = ? AND current_step = ?",
+                (run_id, StageStep.RESULT_PERSISTED.value),
+            ).fetchone():
+                self._pause_stage_in_tx(
+                    conn, project_id=project_id, plan_version=plan_version, stage_id=stage_id,
+                    step=StageStep.EVIDENCE_GAP, pause_source=PauseSource.EVIDENCE_GAP,
+                    reason=f"Cannot verify stored result {evidence_id} for {run_id}",
+                )
+        return None
+
     def _commit_dev_result(
         self,
         *,
@@ -1195,7 +1260,9 @@ class DevFlowController:
         run_id: str,
         evidence_id: str,
     ) -> dict[str, Any]:
-        persisted = self.evidence.read_json(evidence_id)
+        persisted = self._read_result(project_id, plan_version, stage_id, run_id, evidence_id)
+        if persisted is None:
+            return {"run_id": run_id, "stage_id": stage_id, "outcome": "paused", "reason": "evidence_gap"}
         err_cat_str = str(persisted.get("error_category", ""))
         err_cat = ErrorCategory(err_cat_str) if err_cat_str in {e.value for e in ErrorCategory} else ErrorCategory.NONE
 
@@ -1204,6 +1271,8 @@ class DevFlowController:
                 "SELECT * FROM stages WHERE project_id = ? AND plan_version = ? AND stage_id = ?",
                 (project_id, plan_version, stage_id),
             ).fetchone()
+            if stage["active_run_id"] != run_id or stage["current_step"] != StageStep.RESULT_PERSISTED.value:
+                return {"run_id": run_id, "stage_id": stage_id, "outcome": "late_result_ignored"}
             # Anomaly gate
             anomaly_reason = ""
             anomaly_cat = ErrorCategory.NONE
@@ -1247,29 +1316,28 @@ class DevFlowController:
                         anomaly_reason = (
                             f"base_commit mismatch: expected {stage['base_commit']}, got {structured['base_commit']}"
                         )
-                    elif (
-                        persisted.get("produced_commit")
-                        and persisted["produced_commit"] != structured["candidate_commit"]
-                    ):
+                    elif persisted.get("produced_commit") != structured["candidate_commit"]:
                         anomaly_cat = ErrorCategory.CANDIDATE_MISMATCH
                         anomaly_reason = (
                             f"produced_commit conflict: adapter reported {persisted['produced_commit']}, "
                             f"JSON claimed {structured['candidate_commit']}"
                         )
+                    elif sorted(persisted["changed_files"]) != sorted(structured["changed_files"]):
+                        anomaly_cat = ErrorCategory.CANDIDATE_MISMATCH
+                        anomaly_reason = "Execution and developer JSON disagree on changed files"
                     else:
-                        exec_tests = persisted.get("tests_run") or {}
+                        exec_tests = persisted["tests_run"]
                         json_tests = structured["tests_run"]
-                        if exec_tests and exec_tests != json_tests:
+                        if exec_tests != json_tests:
                             anomaly_cat = ErrorCategory.CANDIDATE_MISMATCH
                             anomaly_reason = (
                                 f"tests_run conflict between execution ({exec_tests}) and JSON ({json_tests})"
                             )
                         else:
-                            authoritative_tests = exec_tests if exec_tests else json_tests
                             req_tests = json.loads(stage["required_tests_json"])
                             failed_req = [
                                 t for t in req_tests
-                                if t in authoritative_tests and authoritative_tests[t] != "passed"
+                                if t in exec_tests and exec_tests[t] != "passed"
                             ]
                             if failed_req:
                                 anomaly_cat = ErrorCategory.PROCESS_CRASH
@@ -1296,9 +1364,7 @@ class DevFlowController:
                 }
 
             structured = persisted["structured_output"]
-            exec_tests = persisted.get("tests_run") or {}
-            authoritative_tests = exec_tests if exec_tests else structured["tests_run"]
-            candidate_commit = str(persisted.get("produced_commit") or structured["candidate_commit"])
+            candidate_commit = persisted["produced_commit"]
             parent_sha = stage["active_candidate_commit"] or str(structured["base_commit"])
             now = utc_now_iso()
 
@@ -1316,11 +1382,11 @@ class DevFlowController:
                     parent_sha,
                     str(stage["base_commit"]),
                     run_id,
-                    json.dumps(persisted.get("changed_files") or structured["changed_files"]),
+                    json.dumps(persisted["changed_files"]),
                     now,
                 ),
             )
-            for test_id, status in authoritative_tests.items():
+            for test_id, status in persisted["tests_run"].items():
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO test_records (
@@ -1388,7 +1454,9 @@ class DevFlowController:
         run_id: str,
         evidence_id: str,
     ) -> dict[str, Any]:
-        persisted = self.evidence.read_json(evidence_id)
+        persisted = self._read_result(project_id, plan_version, stage_id, run_id, evidence_id)
+        if persisted is None:
+            return {"run_id": run_id, "stage_id": stage_id, "outcome": "paused", "reason": "evidence_gap"}
         err_cat_str = str(persisted.get("error_category", ""))
         err_cat = ErrorCategory(err_cat_str) if err_cat_str in {e.value for e in ErrorCategory} else ErrorCategory.NONE
 
@@ -1397,6 +1465,8 @@ class DevFlowController:
                 "SELECT * FROM stages WHERE project_id = ? AND plan_version = ? AND stage_id = ?",
                 (project_id, plan_version, stage_id),
             ).fetchone()
+            if stage["active_run_id"] != run_id or stage["current_step"] != StageStep.RESULT_PERSISTED.value:
+                return {"run_id": run_id, "stage_id": stage_id, "outcome": "late_result_ignored"}
             expected_commit = str(stage["active_candidate_commit"] or "")
             expected_round = int(persisted.get("review_round") or 1)
 
@@ -1483,7 +1553,14 @@ class DevFlowController:
                             f"Review round mismatch: expected {expected_round}, got {candidate_obj['review_round']}"
                         )
                     else:
-                        parsed_structured = candidate_obj
+                        issues_by_id = {}
+                        for issue in candidate_obj["issues"]:
+                            if issues_by_id.setdefault(issue["id"], issue) != issue:
+                                anomaly_cat = ErrorCategory.SCHEMA_VIOLATION
+                                anomaly_reason = f"Conflicting reports for issue {issue['id']}"
+                                break
+                        else:
+                            parsed_structured = dict(candidate_obj, issues=list(issues_by_id.values()))
 
             if anomaly_reason or parsed_structured is None:
                 self._pause_stage_in_tx(
@@ -1537,14 +1614,22 @@ class DevFlowController:
                     "SELECT * FROM issues WHERE project_id = ? AND stage_id = ? AND issue_id = ?",
                     (project_id, stage_id, iss["id"]),
                 ).fetchone()
+                was_open_s0 = (
+                    existing_iss is not None
+                    and existing_iss["severity"] == IssueSeverity.S0.value
+                    and existing_iss["status"] in (IssueStatus.OPEN.value, IssueStatus.REOPENED.value)
+                )
+                if (not was_open_s0 and iss["severity"] == IssueSeverity.S0.value
+                        and iss["status"] in (IssueStatus.ACCEPTED_RISK.value, IssueStatus.REVERIFIED_CLOSED.value)
+                        and not (existing_iss and existing_iss["severity"] == IssueSeverity.S0.value
+                                 and existing_iss["status"] == iss["status"])):
+                    s0_override_conflicts.append(f"{iss['id']}: newly reported S0 must be open")
+                    iss = dict(iss, status=IssueStatus.OPEN.value)
                 if existing_iss:
                     effective_severity = str(iss["severity"])
                     effective_status = str(iss["status"])
                     history_note = str(iss["impact"])
-                    if (
-                        existing_iss["severity"] == IssueSeverity.S0.value
-                        and existing_iss["status"] in (IssueStatus.OPEN.value, IssueStatus.REOPENED.value)
-                    ):
+                    if was_open_s0:
                         if effective_severity != IssueSeverity.S0.value:
                             msg = (
                                 f"{iss['id']}: rejected model severity downgrade "
@@ -1553,7 +1638,8 @@ class DevFlowController:
                             s0_override_conflicts.append(msg)
                             history_note = f"Controller {msg}; kept S0 ({iss['impact']})"
                             effective_severity = IssueSeverity.S0.value
-                        if effective_status == IssueStatus.ACCEPTED_RISK.value:
+                            effective_status = existing_iss["status"]
+                        elif effective_status == IssueStatus.ACCEPTED_RISK.value:
                             approved = conn.execute(
                                 """
                                 SELECT 1 FROM approvals
@@ -1578,6 +1664,7 @@ class DevFlowController:
                                 ev_ref=ev_ref,
                             )
                             if not ev_valid:
+                                s0_override_conflicts.append(f"{iss['id']}: missing verification evidence")
                                 history_note = (
                                     f"Controller rejected unverified S0 close with evidence={ev_ref!r}; "
                                     f"kept {existing_iss['status']} ({iss['impact']})"
@@ -1677,7 +1764,7 @@ class DevFlowController:
             # Query authoritative open issues from DB (so omitted old S0 remains open!)
             open_s0 = conn.execute(
                 """
-                SELECT issue_id, file_path, line_no, impact, evidence_ref FROM issues
+                SELECT issue_id, first_seen_round FROM issues
                 WHERE project_id = ? AND stage_id = ? AND severity = ? AND status IN (?, ?)
                 ORDER BY issue_id ASC
                 """,
@@ -1707,7 +1794,7 @@ class DevFlowController:
             enqueue_remediation = False
             unlock_downstream = False
 
-            # 2 & 3. S0 Handling — fingerprint uses stable issue identity/location, NOT mutable evidence label (S1-02)
+            # Each unresolved issue tracks completed remediation attempts independently.
             if s0_override_conflicts:
                 decision = "PAUSED:UNAPPROVED_S0_CHANGE"
                 conn.execute(
@@ -1729,17 +1816,20 @@ class DevFlowController:
                     restricted_role=RunRole.REVIEWER.value,
                 )
             elif open_s0:
-                fp_raw = json.dumps(
-                    [
-                        (r["issue_id"], r["file_path"], r["line_no"])
-                        for r in open_s0
-                    ],
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                s0_fp = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()[:16]
-                prev_fp = str(stage["last_s0_fingerprint"] or "")
-                streak = int(stage["no_progress_streak"]) + 1 if (prev_fp and prev_fp == s0_fp) else 0
+                # The v2 column formerly stored one hash over the whole issue list.
+                # A map of ID -> first unresolved remediation count survives line
+                # changes, omitted issues, restarts and unrelated S0 additions.
+                previous = stage["last_s0_fingerprint"] or ""
+                starts = json.loads(previous) if previous.startswith("{") else {}
+                if previous and not starts:
+                    # Carry forward consecutive rounds for existing v2 databases.
+                    starts = {
+                        row["issue_id"]: max(0, remediation_count - int(stage["no_progress_streak"]) - 1)
+                        for row in open_s0 if row["first_seen_round"] < expected_round
+                    }
+                starts = {r["issue_id"]: starts.get(r["issue_id"], remediation_count) for r in open_s0}
+                s0_fp = json.dumps(starts, sort_keys=True)
+                streak = remediation_count - min(starts.values())
 
                 if remediation_count >= max_rem:
                     decision = "PAUSED:REMEDIATION_LIMIT"
@@ -1869,6 +1959,11 @@ class DevFlowController:
                     )
                     unlock_downstream = True
 
+            # A formal decision consumes its round even when the remediation limit pauses the stage.
+            if decision in {"PAUSED:NO_PROGRESS", "PAUSED:REMEDIATION_LIMIT"}:
+                conn.execute(
+                    "UPDATE stages SET review_round = ? WHERE id = ?", (expected_round, stage["id"])
+                )
             conn.execute(
                 """
                 INSERT INTO reviews (
@@ -1921,6 +2016,28 @@ class DevFlowController:
             "review_round": expected_round,
         }
 
+    def _verified_test(
+        self, conn: Any, project_id: str, stage_id: str, candidate_commit: str, test_id: str
+    ) -> bool:
+        # A matching file alone is insufficient: the developer who produced
+        # this candidate must also own the passed test's execution record.
+        row = conn.execute(
+            """
+            SELECT t.evidence_id FROM test_records t
+            JOIN candidates c ON c.project_id = t.project_id AND c.commit_sha = t.candidate_commit
+            JOIN runs r ON r.run_id = c.run_id AND r.result_evidence_id = t.evidence_id
+            JOIN evidence_files e ON e.evidence_id = t.evidence_id AND e.run_id = r.run_id
+            WHERE t.project_id = ? AND c.stage_id = ? AND t.candidate_commit = ?
+              AND t.test_id = ? AND t.status = 'passed' AND r.role = 'developer'
+              AND r.project_id = c.project_id AND r.stage_id = c.stage_id AND r.status = 'succeeded'
+            """,
+            (project_id, stage_id, candidate_commit, test_id),
+        ).fetchone()
+        return row is not None and self.evidence.belongs_to(
+            row["evidence_id"], project_id=project_id, stage_id=stage_id,
+            candidate_commit=candidate_commit, require_commit=True, allowed_kinds={"run_result"},
+        )
+
     def _is_verifiable_evidence(
         self,
         conn: Any,
@@ -1930,34 +2047,11 @@ class DevFlowController:
         candidate_commit: str,
         ev_ref: str,
     ) -> bool:
-        """Verify evidence refers to either a passed test record with intact bound file,
-        or a verified evidence artifact bound to (project_id, stage_id, candidate_commit).
-        """
-        test_row = conn.execute(
-            """
-            SELECT status, evidence_id FROM test_records
-            WHERE project_id = ? AND candidate_commit = ? AND test_id = ?
-            """,
-            (project_id, candidate_commit, ev_ref),
-        ).fetchone()
-        if test_row is not None and test_row["status"] == "passed":
-            teid = test_row["evidence_id"]
-            if teid and self.evidence.belongs_to(
-                str(teid),
-                project_id=project_id,
-                stage_id=stage_id,
-                candidate_commit=candidate_commit,
-                require_commit=True,
-            ):
-                return True
-            return False
+        if self._verified_test(conn, project_id, stage_id, candidate_commit, ev_ref):
+            return True
         return self.evidence.belongs_to(
-            ev_ref,
-            project_id=project_id,
-            stage_id=stage_id,
-            candidate_commit=candidate_commit,
-            require_commit=True,
-            allowed_kinds={"run_result", "test_log", "review_evidence"},
+            ev_ref, project_id=project_id, stage_id=stage_id, candidate_commit=candidate_commit,
+            require_commit=True, allowed_kinds={"test_log", "review_evidence"},
         )
 
     def _check_evidence_and_tests(
@@ -2006,13 +2100,7 @@ class DevFlowController:
                 gaps.append(f"Required test not run for candidate {candidate_commit[:8]}: {test_id}")
             elif test_row["status"] != "passed":
                 gaps.append(f"Required test did not pass: {test_id} (status={test_row['status']})")
-            elif not test_row["evidence_id"] or not self.evidence.belongs_to(
-                str(test_row["evidence_id"]),
-                project_id=project_id,
-                stage_id=stage_id,
-                candidate_commit=candidate_commit,
-                require_commit=True,
-            ):
+            elif not self._verified_test(conn, project_id, stage_id, candidate_commit, test_id):
                 gaps.append(
                     f"Required test {test_id} evidence file is missing, tampered, or unbound for {stage_id}@{candidate_commit[:8]}"
                 )
@@ -2091,7 +2179,7 @@ class DevFlowController:
         with self._lock:
             # 1. Ambiguous in-flight dispatch intents (unknown launch outcome) -> stay PAUSED
             stuck_runs = self.db.conn.execute(
-                "SELECT * FROM runs WHERE status IN ('starting', 'running', 'unknown')"
+                "SELECT * FROM runs WHERE status IN ('starting', 'running')"
             ).fetchall()
             for r in stuck_runs:
                 with self.db.transaction() as conn:
@@ -2099,6 +2187,10 @@ class DevFlowController:
                         "UPDATE runs SET status = ? WHERE run_id = ?",
                         (RunStatus.UNKNOWN.value, r["run_id"]),
                     )
+                    if not conn.execute(
+                        "SELECT 1 FROM stages WHERE active_run_id = ?", (r["run_id"],)
+                    ).fetchone():
+                        continue  # Preserve a user pause/stop even when the process is uncertain.
                     self._pause_stage_in_tx(
                         conn,
                         project_id=r["project_id"],
@@ -2271,12 +2363,16 @@ class DevFlowController:
         terminated = True
         active_run_id: str | None = None
         with self._lock:
+            # A pause may have cleared the stage pointer while its process
+            # was still running. Resolve the actual outstanding run as well.
             row = self.db.conn.execute(
-                "SELECT active_run_id FROM stages WHERE project_id = ? AND plan_version = ? AND stage_id = ?",
+                """SELECT run_id FROM runs
+                   WHERE project_id = ? AND plan_version = ? AND stage_id = ?
+                     AND status IN ('starting', 'running', 'unknown')""",
                 (project_id, plan_version, stage_id),
             ).fetchone()
-            if row and row["active_run_id"]:
-                active_run_id = str(row["active_run_id"])
+            if row:
+                active_run_id = str(row["run_id"])
                 run_row = self.db.conn.execute(
                     "SELECT status FROM runs WHERE run_id = ?", (active_run_id,)
                 ).fetchone()
@@ -2371,6 +2467,14 @@ class DevFlowController:
             ).fetchone()
             if not st:
                 raise KeyError(f"Unknown stage {project_id}/{stage_id}")
+            if st["status"] != StageStatus.PAUSED.value or st["current_step"] == StageStep.QUEUED.value:
+                return None
+            if conn.execute(
+                """SELECT 1 FROM runs WHERE project_id = ? AND plan_version = ? AND stage_id = ?
+                   AND status IN ('starting', 'running', 'unknown')""",
+                (project_id, plan_version, stage_id),
+            ).fetchone():
+                return None
             target_role = role or str(st["restricted_role"] or (RunRole.REVIEWER.value if st["active_candidate_commit"] else RunRole.DEVELOPER.value))
             conn.execute(
                 """
@@ -2394,7 +2498,7 @@ class DevFlowController:
             role=target_role,
             dispatch_kind=dispatch_kind,
             plan_version=plan_version,
-            dedupe_key=f"manual-continue:{project_id}:{stage_id}:{st['pause_epoch']}:{st['review_round']}:{st['remediation_count']}:{uuid.uuid4().hex[:6]}",
+            dedupe_key=f"manual-continue:{project_id}:{plan_version}:{stage_id}:{st['pause_epoch']}",
         )
 
     def notify_quota_recovered(self, provider: str, notification_key: str) -> dict[str, Any]:
@@ -2441,7 +2545,7 @@ class DevFlowController:
                 if rcfg.provider != provider:
                     continue
                 if st["quota_recovery_policy"] == QuotaRecoveryPolicy.AUTO.value:
-                    dkey = f"quota-auto:{pid}:{sid}:{st['pause_epoch']}:{st['review_round']}:{st['remediation_count']}"
+                    dkey = f"quota-auto:{pid}:{pver}:{sid}:{role}:{st['pause_epoch']}"
                     auto_targets.append((pid, pver, sid, role, dkey))
                 else:
                     conn.execute(

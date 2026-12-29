@@ -29,6 +29,11 @@ def _is_nonempty_str(value: Any) -> bool:
     return isinstance(value, str) and len(value.strip()) > 0
 
 
+def _valid_enum(value: Any, choices: set[str]) -> bool:
+    # Raw JSON values can be arrays or objects, which are unhashable.
+    return isinstance(value, str) and value in choices
+
+
 def validate_review_result(data: Any) -> list[str]:
     """Validate a review result against Schema Version 1.
 
@@ -71,7 +76,7 @@ def validate_review_result(data: Any) -> list[str]:
         if not _is_strict_int(rr) or rr < 1:
             errors.append("review_round must be a positive integer")
 
-    if "verdict" in data and data["verdict"] not in _VALID_VERDICTS:
+    if "verdict" in data and not _valid_enum(data["verdict"], _VALID_VERDICTS):
         errors.append(f"verdict must be one of {sorted(_VALID_VERDICTS)}")
 
     if "acceptance" in data:
@@ -98,7 +103,7 @@ def validate_review_result(data: Any) -> list[str]:
                         errors.append(f"Duplicate acceptance id: {item['id']}")
                     else:
                         seen_ids.add(item["id"])
-                if "status" in item and item["status"] not in _VALID_ACCEPTANCE_STATUS:
+                if "status" in item and not _valid_enum(item["status"], _VALID_ACCEPTANCE_STATUS):
                     errors.append(
                         f"acceptance[{idx}].status must be one of {sorted(_VALID_ACCEPTANCE_STATUS)}"
                     )
@@ -126,9 +131,9 @@ def validate_review_result(data: Any) -> list[str]:
                         errors.append(f"issues[{idx}].{field_name} must be a non-empty string")
                 if "line" in item and (not _is_strict_int(item["line"]) or item["line"] < 1):
                     errors.append(f"issues[{idx}].line must be a positive integer")
-                if "severity" in item and item["severity"] not in _VALID_SEVERITIES:
+                if "severity" in item and not _valid_enum(item["severity"], _VALID_SEVERITIES):
                     errors.append(f"issues[{idx}].severity must be one of {sorted(_VALID_SEVERITIES)}")
-                if "status" in item and item["status"] not in _VALID_ISSUE_STATUS:
+                if "status" in item and not _valid_enum(item["status"], _VALID_ISSUE_STATUS):
                     errors.append(f"issues[{idx}].status must be one of {sorted(_VALID_ISSUE_STATUS)}")
 
     return errors
@@ -179,9 +184,9 @@ def validate_dev_result(data: Any) -> list[str]:
             errors.append("tests_run must be an object mapping test_id to status")
         else:
             for k, v in tr.items():
-                if not _is_nonempty_str(k) or v not in {"passed", "failed", "not_run"}:
+                if not _is_nonempty_str(k) or not _valid_enum(v, {"passed", "failed", "not_run"}):
                     errors.append(f"tests_run[{k!r}] must map non-empty id to passed|failed|not_run")
-    if "status" in data and data["status"] not in {"completed", "blocked", "failed"}:
+    if "status" in data and not _valid_enum(data["status"], {"completed", "blocked", "failed"}):
         errors.append("status must be one of ['blocked', 'completed', 'failed']")
     return errors
 
