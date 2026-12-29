@@ -112,6 +112,10 @@ class _CodexRunState:
     stderr_thread: threading.Thread | None = None
     timed_out: bool = False
     cancelled: bool = False
+    required_step_denied: bool = False
+    cmd_succeeded: int = 0
+    cmd_failed: int = 0
+    cmd_denied: int = 0
     event_seq: int = 0
     error_message: str = ""
 
@@ -413,12 +417,17 @@ class CodexAdapter(AgentAdapter):
         else:
             overage_risk = None
 
-        # Collect ALL rate-limit windows (primary, secondary, and rateLimitsByLimitId)
+        # Collect ALL rate-limit windows (primary, secondary, and rateLimitsByLimitId) — R05: reject incomplete windows!
         window_usages: list[tuple[str, float]] = []
+        has_unknown_window = False
         for win_name in ("primary", "secondary"):
             w = rl.get(win_name)
-            if isinstance(w, dict) and isinstance(w.get("usedPercent"), (int, float)):
-                window_usages.append((win_name, float(w["usedPercent"])))
+            if isinstance(w, dict):
+                pct = w.get("usedPercent")
+                if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+                    window_usages.append((win_name, float(pct)))
+                else:
+                    has_unknown_window = True
         by_limit = limits.get("rateLimitsByLimitId")
         if isinstance(by_limit, dict):
             for lim_id, lim_obj in by_limit.items():
@@ -426,8 +435,12 @@ class CodexAdapter(AgentAdapter):
                     continue
                 for win_name in ("primary", "secondary"):
                     w = lim_obj.get(win_name)
-                    if isinstance(w, dict) and isinstance(w.get("usedPercent"), (int, float)):
-                        window_usages.append((f"{lim_id}.{win_name}", float(w["usedPercent"])))
+                    if isinstance(w, dict):
+                        pct = w.get("usedPercent")
+                        if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+                            window_usages.append((f"{lim_id}.{win_name}", float(pct)))
+                        else:
+                            has_unknown_window = True
                 if lim_obj.get("rateLimitReachedType") is not None or lim_obj.get("spendControlReached") is True:
                     rate_limit_reached = lim_obj.get("rateLimitReachedType") or "limit_reached"
 
@@ -440,12 +453,12 @@ class CodexAdapter(AgentAdapter):
                 if exhausted_windows
                 else "Codex subscription rate limit or spend control reached"
             )
-        elif window_usages:
+        elif has_unknown_window or not window_usages:
+            quota_status = "unknown"
+            reason = "One or more declared Codex quota windows lack valid usedPercent"
+        else:
             quota_status = "available"
             reason = f"ChatGPT subscription active (used={used_pct}%), zero extra credits"
-        else:
-            quota_status = "unknown"
-            reason = "Unable to determine Codex quota window usage"
 
         return AuthCheckResult(
             auth_status="authenticated",
@@ -634,10 +647,24 @@ class CodexAdapter(AgentAdapter):
                     item = obj.get("item") or {}
                     item_type = str(item.get("type") or "")
                     exit_code = item.get("exit_code")
+                    item_status = str(item.get("status") or "")
+                    agg_out = str(item.get("aggregated_output") or "")
+                    denied = False
+                    if item_type == "command_execution":
+                        if item_status == "completed" and (exit_code is None or exit_code == 0):
+                            state.cmd_succeeded += 1
+                        elif item_status == "failed" or (isinstance(exit_code, int) and exit_code != 0):
+                            state.cmd_failed += 1
+                            low = agg_out.lower()
+                            if any(tok in low for tok in ("permission denied", "access denied", "rejected", "blocked")):
+                                denied = True
+                                state.cmd_denied += 1
                     ev = AgentEvent(
                         state.event_seq,
-                        "tool_result" if item_type == "command_execution" else "progress",
+                        "tool_denied" if denied else ("tool_result" if item_type == "command_execution" else "progress"),
                         {"item_type": item_type, "status": item.get("status"), "exit_code": exit_code},
+                        required_step=denied,
+                        denied=denied,
                         dedupe_key=f"{handle.run_id}:seq:{state.event_seq}",
                     )
                 else:
@@ -715,6 +742,19 @@ class CodexAdapter(AgentAdapter):
                         err_cat = ErrorCategory.WORKSPACE_CONFLICT
                         err_msg = "Read-only Codex reviewer mutated repository state"
 
+            # R04: If reviewer failed inspection commands with no successful read, mark required_step_denied!
+            required_denied = (
+                state.cmd_denied > 0
+                and state.cmd_succeeded == 0
+            ) or (
+                state.cmd_failed > 0
+                and state.cmd_succeeded == 0
+            )
+            state.required_step_denied = required_denied
+            if required_denied and err_cat == ErrorCategory.NONE:
+                err_cat = ErrorCategory.REQUIRED_STEP_DENIED
+                err_msg = err_msg or "Codex reviewer failed all attempted inspection commands"
+
             return AgentResult(
                 run_id=state.request.run_id,
                 exit_code=exit_code,
@@ -725,6 +765,7 @@ class CodexAdapter(AgentAdapter):
                 error_category=err_cat,
                 error_message=err_msg,
                 usage=state.usage,
+                required_step_denied=required_denied,
             )
         finally:
             state.temp_dir.cleanup()

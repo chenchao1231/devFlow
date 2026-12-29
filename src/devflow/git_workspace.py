@@ -282,6 +282,26 @@ class GitWorkspace:
             )
         return records
 
+    def _status_entries(self) -> list[tuple[str, str, str | None]]:
+        """Return (status_xy, path, old_path_if_rename) using NUL-delimited Git output."""
+        raw = self._git_bytes(["status", "--porcelain=v1", "-z", "-uall"]).stdout
+        tokens = raw.split(b"\x00")
+        entries: list[tuple[str, str, str | None]] = []
+        i = 0
+        while i < len(tokens):
+            entry = tokens[i]
+            i += 1
+            if not entry or len(entry) < 4:
+                continue
+            status_xy = entry[:2].decode("ascii", errors="replace")
+            path_part = entry[3:].decode("utf-8", errors="replace").replace("\\", "/")
+            old_part: str | None = None
+            if status_xy[0] in ("R", "C") and i < len(tokens):
+                old_part = tokens[i].decode("utf-8", errors="replace").replace("\\", "/")
+                i += 1
+            entries.append((status_xy, path_part, old_part))
+        return entries
+
     def commit_checkpoint(
         self,
         *,
@@ -299,6 +319,7 @@ class GitWorkspace:
             raise GitWorkspaceError(
                 f"Unexpected parent HEAD drift: expected {expected_parent}, actual {ident.head_sha}"
             )
+        entries = self._status_entries()
         changed = self.dirty_files()
         if not changed:
             raise GitWorkspaceError("No changes to commit for checkpoint")
@@ -310,8 +331,15 @@ class GitWorkspace:
                 raise GitWorkspaceError(
                     f"Working tree changed after tests: expected tree {expected_tree_id}, actual {actual_tree}"
                 )
-        # Stage only the verified changed files explicitly (never blind `git add -A`)
-        self._git(["add", "--", *changed])
+        # Stage only paths that actually have unstaged/untracked worktree changes;
+        # leave already-staged renames/deletions cleanly in the index (R07).
+        to_stage: list[str] = []
+        for status_xy, path_part, _old_part in entries:
+            if status_xy == "??" or (len(status_xy) >= 2 and status_xy[1] != " "):
+                if path_part not in to_stage:
+                    to_stage.append(path_part)
+        if to_stage:
+            self._git(["add", "-A", "--", *to_stage])
         if expected_tree_id is not None:
             staged_tree = self._git(["write-tree"]).stdout.strip()
             if staged_tree != expected_tree_id:

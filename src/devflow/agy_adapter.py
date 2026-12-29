@@ -267,15 +267,18 @@ class AgyAdapter(AgentAdapter):
         fractions: dict[str, float] = {}
         resets_at: str | None = None
         exhausted = False
+        has_unknown_bucket = False
         for b in buckets:
             win = str(b.get("window") or b.get("id") or "")
             frac = b.get("remaining_fraction")
-            if isinstance(frac, (int, float)):
+            if isinstance(frac, (int, float)) and not isinstance(frac, bool):
                 fractions[win] = float(frac)
                 if frac <= 0:
                     exhausted = True
                     if not resets_at and isinstance(b.get("reset_time"), str):
                         resets_at = b["reset_time"]
+            else:
+                has_unknown_bucket = True
 
         fp = hashlib.sha256(
             json.dumps(
@@ -300,17 +303,29 @@ class AgyAdapter(AgentAdapter):
             "num_turns": num_turns,
             "useG1Credits": False,
             "remaining_fractions": fractions,
+            "has_unknown_bucket": has_unknown_bucket,
             "config_fingerprint": fp,
             "revalidated_due_to_change": fp_changed,
         }
 
-        if not fractions:
+        if exhausted:
+            return AuthCheckResult(
+                auth_status="authenticated",
+                billing_source="subscription",
+                overage_risk=False,
+                quota_status="exhausted",
+                reason="Antigravity quota bucket exhausted",
+                evidence=ev,
+                resets_at=resets_at,
+            )
+
+        if has_unknown_bucket or not fractions:
             return AuthCheckResult(
                 auth_status="authenticated",
                 billing_source="subscription",
                 overage_risk=False,
                 quota_status="unknown",
-                reason="No quota buckets found for target model group",
+                reason="One or more Antigravity quota buckets missing valid remaining_fraction",
                 evidence=ev,
             )
 
@@ -318,8 +333,8 @@ class AgyAdapter(AgentAdapter):
             auth_status="authenticated",
             billing_source="subscription",
             overage_risk=False,  # Session-only useG1Credits=false always enforced
-            quota_status="exhausted" if exhausted else "available",
-            reason="OAuth subscription active, useG1Credits=false" if not exhausted else "Antigravity quota bucket exhausted",
+            quota_status="available",
+            reason="OAuth subscription active, useG1Credits=false",
             evidence=ev,
             resets_at=resets_at,
         )
