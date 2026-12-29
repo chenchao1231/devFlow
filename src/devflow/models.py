@@ -185,6 +185,7 @@ class AdapterCapabilities:
     cancel: bool
     readonly_enforcement: bool
     evidence: str = ""
+    model_reasoning_efforts: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

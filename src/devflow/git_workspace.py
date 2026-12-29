@@ -127,15 +127,46 @@ class GitWorkspace:
             remote_count=len(remotes),
         )
 
+    def _git_bytes(self, args: list[str], *, check: bool = True, timeout: int = 30, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
+        cmd = ["git", *args]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(self.path),
+            env=env if env is not None else self._env,
+            capture_output=True,
+            shell=False,
+            timeout=timeout,
+            check=False,
+        )
+        if check and proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+            raise GitWorkspaceError(
+                f"git {' '.join(args)} failed (exit={proc.returncode}): {redact_text(err)}"
+            )
+        return proc
+
     def dirty_files(self) -> list[str]:
-        out = self._git(["status", "--porcelain"]).stdout
+        """Return raw UTF-8 paths of modified/untracked files using NUL-delimited Git output."""
+        raw = self._git_bytes(["status", "--porcelain=v1", "-z", "-uall"]).stdout
+        tokens = raw.split(b"\x00")
         files: list[str] = []
-        for line in out.splitlines():
-            if len(line) >= 4:
-                entry = line[3:].strip()
-                if " -> " in entry:
-                    entry = entry.split(" -> ", 1)[1].strip()
-                files.append(entry.replace("\\", "/"))
+        i = 0
+        while i < len(tokens):
+            entry = tokens[i]
+            i += 1
+            if not entry or len(entry) < 4:
+                continue
+            status_xy = entry[:2].decode("ascii", errors="replace")
+            path_part = entry[3:].decode("utf-8", errors="replace").replace("\\", "/")
+            if status_xy[0] in ("R", "C") and i < len(tokens):
+                # In -z mode, rename/copy has the new path followed by the old path in the next token
+                old_part = tokens[i].decode("utf-8", errors="replace").replace("\\", "/")
+                i += 1
+                files.append(path_part)
+                if old_part and old_part not in files:
+                    files.append(old_part)
+            else:
+                files.append(path_part)
         return files
 
     def ensure_clean_tree(self) -> None:
@@ -143,12 +174,14 @@ class GitWorkspace:
         if dirty:
             raise WorkspaceDirtyError(dirty)
 
-    def create_or_switch_branch(self, branch_name: str) -> str:
+    def create_or_switch_branch(self, branch_name: str, *, allow_dirty: bool = False) -> str:
         clean_name = branch_name.strip()
         if not clean_name or clean_name in _PROTECTED_BRANCHES:
             raise GitWorkspaceError(f"Refusing to operate directly on protected branch: {clean_name!r}")
         if not clean_name.startswith("devflow/"):
             raise GitWorkspaceError(f"Dedicated branch must start with 'devflow/', got: {clean_name!r}")
+        if not allow_dirty:
+            self.ensure_clean_tree()
         exists = self._git(["rev-parse", "--verify", f"refs/heads/{clean_name}"], check=False).returncode == 0
         if exists:
             self._git(["checkout", clean_name])
@@ -159,9 +192,31 @@ class GitWorkspace:
     def current_head(self) -> str:
         return self._git(["rev-parse", "HEAD"]).stdout.strip()
 
+    def commit_tree_id(self, commit_sha: str) -> str:
+        return self._git(["rev-parse", f"{commit_sha}^{{tree}}"]).stdout.strip()
+
+    def snapshot_tree_id(self, paths: list[str] | tuple[str, ...] | None = None) -> str:
+        """Compute the exact Git tree ID of the current working tree (via temp index, never mutating real index)."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="devflow-git-idx-") as tmp:
+            idx_path = str(Path(tmp) / "index")
+            tmp_env = dict(self._env)
+            tmp_env["GIT_INDEX_FILE"] = idx_path
+            self._git_bytes(["read-tree", "HEAD"], env=tmp_env)
+            target_paths = list(paths) if paths is not None else self.dirty_files()
+            if target_paths:
+                self._git_bytes(["add", "-A", "--", *target_paths], env=tmp_env)
+            tree_sha = self._git_bytes(["write-tree"], env=tmp_env).stdout.decode("utf-8").strip()
+            return tree_sha
+
     def diff_from(self, base_commit: str, *, include_untracked: bool = True) -> DiffReport:
-        names_proc = self._git(["diff", "--name-only", base_commit])
-        changed = [n.strip().replace("\\", "/") for n in names_proc.stdout.splitlines() if n.strip()]
+        names_raw = self._git_bytes(["diff", "--name-only", "-z", base_commit]).stdout
+        changed = [
+            n.decode("utf-8", errors="replace").replace("\\", "/")
+            for n in names_raw.split(b"\x00")
+            if n
+        ]
         if include_untracked:
             for f in self.dirty_files():
                 if f not in changed:
@@ -233,20 +288,45 @@ class GitWorkspace:
         base_commit: str,
         message: str,
         allowed_globs: list[str] | tuple[str, ...] | None = None,
+        expected_parent_sha: str | None = None,
+        expected_tree_id: str | None = None,
     ) -> CheckpointInfo:
         ident = self.verify_repo_identity()
         if ident.branch in _PROTECTED_BRANCHES:
             raise GitWorkspaceError(f"Refusing to commit checkpoint on protected branch {ident.branch!r}")
+        expected_parent = expected_parent_sha if expected_parent_sha is not None else base_commit
+        if ident.head_sha != expected_parent:
+            raise GitWorkspaceError(
+                f"Unexpected parent HEAD drift: expected {expected_parent}, actual {ident.head_sha}"
+            )
         changed = self.dirty_files()
         if not changed:
             raise GitWorkspaceError("No changes to commit for checkpoint")
         if allowed_globs:
             self.check_allowed_scope(changed, allowed_globs)
+        if expected_tree_id is not None:
+            actual_tree = self.snapshot_tree_id(changed)
+            if actual_tree != expected_tree_id:
+                raise GitWorkspaceError(
+                    f"Working tree changed after tests: expected tree {expected_tree_id}, actual {actual_tree}"
+                )
         # Stage only the verified changed files explicitly (never blind `git add -A`)
         self._git(["add", "--", *changed])
+        if expected_tree_id is not None:
+            staged_tree = self._git(["write-tree"]).stdout.strip()
+            if staged_tree != expected_tree_id:
+                raise GitWorkspaceError(
+                    f"Staged tree mismatch before commit: expected {expected_tree_id}, actual {staged_tree}"
+                )
         parent_sha = ident.head_sha
         self._git(["commit", "-m", message])
         new_sha = self.current_head()
+        if expected_tree_id is not None:
+            committed_tree = self.commit_tree_id(new_sha)
+            if committed_tree != expected_tree_id:
+                raise GitWorkspaceError(
+                    f"Committed tree mismatch: expected {expected_tree_id}, actual {committed_tree}"
+                )
         diff_text = self._git(["diff", base_commit, new_sha]).stdout
         return CheckpointInfo(
             commit_sha=new_sha,

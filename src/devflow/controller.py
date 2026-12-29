@@ -451,7 +451,17 @@ class DevFlowController:
                 f"Unsupported model {role_config.model!r} for provider {role_config.provider}",
                 {"supported_models": list(caps.supported_models)},
             )
-        if role_config.reasoning_effort not in caps.reasoning_efforts:
+        allowed_for_model = caps.model_reasoning_efforts.get(role_config.model) if caps.model_reasoning_efforts else None
+        if allowed_for_model is not None:
+            if role_config.reasoning_effort not in allowed_for_model:
+                return (
+                    False,
+                    ErrorCategory.UNSUPPORTED_CAPABILITY,
+                    PauseSource.ANOMALY,
+                    f"Unsupported reasoning effort {role_config.reasoning_effort!r} for model {role_config.model!r}",
+                    {"model": role_config.model, "supported_efforts": list(allowed_for_model)},
+                )
+        elif role_config.reasoning_effort not in caps.reasoning_efforts:
             return (
                 False,
                 ErrorCategory.UNSUPPORTED_CAPABILITY,
