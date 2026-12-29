@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import queue
 import subprocess
 import tempfile
@@ -116,6 +117,7 @@ class _CodexRunState:
     cmd_succeeded: int = 0
     cmd_failed: int = 0
     cmd_denied: int = 0
+    diff_inspected: bool = False
     event_seq: int = 0
     error_message: str = ""
 
@@ -417,14 +419,19 @@ class CodexAdapter(AgentAdapter):
         else:
             overage_risk = None
 
-        # Collect ALL rate-limit windows (primary, secondary, and rateLimitsByLimitId) — R05: reject incomplete windows!
+        # Collect ALL rate-limit windows (primary, secondary, and rateLimitsByLimitId) — R05: reject incomplete/out-of-range windows!
         window_usages: list[tuple[str, float]] = []
         has_unknown_window = False
         for win_name in ("primary", "secondary"):
             w = rl.get(win_name)
             if isinstance(w, dict):
                 pct = w.get("usedPercent")
-                if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+                if (
+                    isinstance(pct, (int, float))
+                    and not isinstance(pct, bool)
+                    and math.isfinite(float(pct))
+                    and float(pct) >= 0.0
+                ):
                     window_usages.append((win_name, float(pct)))
                 else:
                     has_unknown_window = True
@@ -437,7 +444,12 @@ class CodexAdapter(AgentAdapter):
                     w = lim_obj.get(win_name)
                     if isinstance(w, dict):
                         pct = w.get("usedPercent")
-                        if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+                        if (
+                            isinstance(pct, (int, float))
+                            and not isinstance(pct, bool)
+                            and math.isfinite(float(pct))
+                            and float(pct) >= 0.0
+                        ):
                             window_usages.append((f"{lim_id}.{win_name}", float(pct)))
                         else:
                             has_unknown_window = True
@@ -445,7 +457,7 @@ class CodexAdapter(AgentAdapter):
                     rate_limit_reached = lim_obj.get("rateLimitReachedType") or "limit_reached"
 
         used_pct = primary.get("usedPercent")
-        exhausted_windows = [name for name, pct in window_usages if pct >= 100]
+        exhausted_windows = [name for name, pct in window_usages if pct >= 100.0]
         if ordinary_allowed is False or rate_limit_reached is not None or spend_reached is True or exhausted_windows:
             quota_status = "exhausted"
             reason = (
@@ -455,7 +467,7 @@ class CodexAdapter(AgentAdapter):
             )
         elif has_unknown_window or not window_usages:
             quota_status = "unknown"
-            reason = "One or more declared Codex quota windows lack valid usedPercent"
+            reason = "One or more declared Codex quota windows lack valid non-negative usedPercent"
         else:
             quota_status = "available"
             reason = f"ChatGPT subscription active (used={used_pct}%), zero extra credits"
@@ -649,10 +661,22 @@ class CodexAdapter(AgentAdapter):
                     exit_code = item.get("exit_code")
                     item_status = str(item.get("status") or "")
                     agg_out = str(item.get("aggregated_output") or "")
+                    cmd_text = str(item.get("command") or "")
                     denied = False
                     if item_type == "command_execution":
                         if item_status == "completed" and (exit_code is None or exit_code == 0):
                             state.cmd_succeeded += 1
+                            cmd_low = cmd_text.lower()
+                            cand_sha = (state.request.candidate_commit or "").lower()
+                            base_sha = (state.request.base_commit or "").lower()
+                            mentions_diff = "git diff" in cmd_low or "git show" in cmd_low
+                            mentions_target = (
+                                (not cand_sha and mentions_diff)
+                                or (cand_sha and (cand_sha[:7] in cmd_low or cand_sha in cmd_low))
+                                or (base_sha and base_sha[:7] in cmd_low)
+                            )
+                            if mentions_diff and mentions_target:
+                                state.diff_inspected = True
                         elif item_status == "failed" or (isinstance(exit_code, int) and exit_code != 0):
                             state.cmd_failed += 1
                             low = agg_out.lower()
@@ -662,7 +686,12 @@ class CodexAdapter(AgentAdapter):
                     ev = AgentEvent(
                         state.event_seq,
                         "tool_denied" if denied else ("tool_result" if item_type == "command_execution" else "progress"),
-                        {"item_type": item_type, "status": item.get("status"), "exit_code": exit_code},
+                        {
+                            "item_type": item_type,
+                            "status": item.get("status"),
+                            "exit_code": exit_code,
+                            "command": redact_text(cmd_text)[:200] if cmd_text else "",
+                        },
                         required_step=denied,
                         denied=denied,
                         dedupe_key=f"{handle.run_id}:seq:{state.event_seq}",
@@ -742,18 +771,26 @@ class CodexAdapter(AgentAdapter):
                         err_cat = ErrorCategory.WORKSPACE_CONFLICT
                         err_msg = "Read-only Codex reviewer mutated repository state"
 
-            # R04: If reviewer failed inspection commands with no successful read, mark required_step_denied!
+            # R04: For read-only reviewers bound to a candidate, require an actual successful diff inspection!
+            effective_readonly = state.request.role_config.readonly or state.request.role_config.role in READONLY_ROLES
+            missing_diff_inspection = (
+                effective_readonly
+                and bool(state.request.candidate_commit)
+                and not state.diff_inspected
+            )
             required_denied = (
-                state.cmd_denied > 0
-                and state.cmd_succeeded == 0
-            ) or (
-                state.cmd_failed > 0
-                and state.cmd_succeeded == 0
+                (state.cmd_denied > 0 and state.cmd_succeeded == 0)
+                or (state.cmd_failed > 0 and state.cmd_succeeded == 0)
+                or missing_diff_inspection
             )
             state.required_step_denied = required_denied
             if required_denied and err_cat == ErrorCategory.NONE:
                 err_cat = ErrorCategory.REQUIRED_STEP_DENIED
-                err_msg = err_msg or "Codex reviewer failed all attempted inspection commands"
+                err_msg = err_msg or (
+                    "Codex reviewer completed without successfully inspecting candidate diff"
+                    if missing_diff_inspection
+                    else "Codex reviewer failed all attempted inspection commands"
+                )
 
             return AgentResult(
                 run_id=state.request.run_id,

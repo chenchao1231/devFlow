@@ -1,6 +1,6 @@
 # AI DevFlow V1.0 · P2 双客户端与 Git 验证报告
 
-**结论：P2 经两轮独立代码评审整改复测通过。** 2026-12-29 先后修复首轮 9 项 S0 + 2 项 S1（提交 `a77d81e`）以及复审 R01～R07 共 4 项 S0 + 3 项 S1。通过仓库全部 **69** 项单元测试、首轮 19 项回归脚本、复审 10 项边界脚本以及控制器驱动的真实隔离双客户端联调。脱敏证据见 [P2-evidence.json](./P2-evidence.json)。
+**结论：P2 经三轮独立代码评审整改复测通过。** 2026-12-29 先后完成首轮 9 项 S0 + 2 项 S1（`a77d81e`）、复审 R01～R07（`2e469dc`）及第三轮剩余 4 项 S0 + 1 项 S1 加固。仓库 **70/70** 单元测试、首轮 **19/19**、第二轮 **10/10** 及第三轮 **10/10**（共 **109** 项测试）全部通过，且最新真实联调 SQLite / SHA-256 / Git Tree ID 已独立核验一致。脱敏证据见 [P2-evidence.json](./P2-evidence.json)。
 
 [实施说明](./plan.md) · [脱敏实测证据](./P2-evidence.json) · [需求书](../01-AI-DevFlow-V1.0-需求书.md) · [开发计划书](../02-AI-DevFlow-V1.0-开发计划书.md)
 
@@ -43,8 +43,19 @@
 - **评审者运行**：Codex `0.171.0` (`gpt-6.3-astra`, `high`, 只读沙箱) — `run-66d57215e5a8` / `ev-514e959921b0` / `controller_decision=PASSED` / `role_sessions_isolated=true`
 - **控制器最终判定**：`controller_stage_status = PASSED`，`controller_current_step = VERDICT_COMMITTED`
 
-## 4. 复测命令与结果
+## 4. 第三轮评审加固汇总（基于 `98c511f`）
 
-- `python -B -m unittest discover -s tests -v`：**69 / 69 通过**（含 R01～R07 永久回归用例）
-- `python -B review_p2_7d13abe.py`（首轮 19 项回归）：**19 / 19 通过（71.031s）**
-- `python -B recheck_0010bb4.py`（复审 10 项边界）：**10 / 10 通过（16.450s）**
+| 编号 | 加固要点 | 复测结果 |
+| --- | --- | --- |
+| R01 | `_VerifiedDevAdapter.collect_result()` 在测试/提交前严格校验 `raw.run_id == req.run_id`；兼容 P1 格式分支调用完整 `validate_dev_result()` | ✅ 错误 `run_id` 与非法 SHA/类型均拦截且 `HEAD` 未变 |
+| R02 | `GitWorkspace.commit_checkpoint()` 增加 `should_cancel` 回调，在 `git write-tree` 核验后、`git commit` 前执行最终取消检查 | ✅ 写出树后停止不再产生孤立提交（`head_changed=False`, `candidates=0`） |
+| R04 | `CodexAdapter` 追踪针对目标候选的成功 `git diff`/`git show` 检查并记录脱敏命令文本；仅执行无关命令或零读取均标 `REQUIRED_STEP_DENIED` | ✅ 混合失败/零读取均 `PAUSED`，有效读取 `PASSED` |
+| R05 | `AgyAdapter` 校验 `remaining_fraction` 有限且位于 `[0, 1]`；`CodexAdapter` 校验 `usedPercent` 有限且 `>= 0` | ✅ `1.25` 与 `-1` 均返回 `unknown` |
+| R06 | `AgyAdapter.check_auth()` 在账号或 CLI 版本变化时清理 `_cached_caps`，触发当轮重新执行 `agy models` | ✅ 切换账号后立即拦截被移除模型 |
+
+## 5. 复测命令与结果
+
+- `python -B -m unittest discover -s tests -v`：**70 / 70 通过**（含永久化的 `test_round3_regressions`）
+- `python -B review_p2_7d13abe.py`：**19 / 19 通过**
+- `python -B recheck_0010bb4.py`：**10 / 10 通过**
+- `python -B recheck_98c511f.py`：**10 / 10 通过**

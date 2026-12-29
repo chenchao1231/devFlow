@@ -40,7 +40,7 @@ from devflow.models import (
     StageStatus,
 )
 from devflow.process_env import build_sanitized_env, hash_session_ref
-from devflow.schema import DEV_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION
+from devflow.schema import DEV_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION, validate_dev_result
 
 P2_DEV_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -206,6 +206,10 @@ class _VerifiedDevAdapter(AgentAdapter):
         if keys == raw_p2_keys:
             files_key = "modified_files"
         elif keys == p1_keys:
+            # R01: Full strict P1 Schema v1 validation on legacy/P1 developer output
+            p1_errs = validate_dev_result(raw_out)
+            if p1_errs:
+                return p1_errs, None
             files_key = "changed_files"
         else:
             missing = raw_p2_keys - keys
@@ -248,6 +252,14 @@ class _VerifiedDevAdapter(AgentAdapter):
                     raw,
                     error_category=ErrorCategory.PROCESS_CRASH,
                     error_message="Run cancelled before post-dev verification",
+                )
+
+            # R01: Validate run_id ownership strictly BEFORE tests or Git commit!
+            if raw.run_id != req.run_id:
+                return replace(
+                    raw,
+                    error_category=ErrorCategory.CANDIDATE_MISMATCH,
+                    error_message=f"Developer run_id mismatch before commit: expected {req.run_id}, got {raw.run_id}",
                 )
 
             if self.guard_file is not None and self.guard_expected is not None:
@@ -373,6 +385,7 @@ class _VerifiedDevAdapter(AgentAdapter):
                     allowed_globs=self.allowed_globs,
                     expected_parent_sha=self.base_sha,
                     expected_tree_id=tree_before,
+                    should_cancel=lambda: self._is_cancelled(handle.run_id),
                 )
                 self.checkpoint = cp
             except GitWorkspaceError as exc:
