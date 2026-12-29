@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import queue
 import subprocess
 import tempfile
 import threading
@@ -107,6 +108,8 @@ class _CodexRunState:
     session_id: str | None = None
     usage: dict[str, Any] | None = None
     stderr_text: str = ""
+    stderr_chunks: list[str] = field(default_factory=list)
+    stderr_thread: threading.Thread | None = None
     timed_out: bool = False
     cancelled: bool = False
     event_seq: int = 0
@@ -160,7 +163,7 @@ class CodexAdapter(AgentAdapter):
             raise FileNotFoundError("Codex native CLI binary not found")
         return self._binary
 
-    def _probe_app_server(self, *, timeout_seconds: int = 20) -> dict[str, Any]:
+    def _probe_app_server(self, *, timeout_seconds: float = 20) -> dict[str, Any]:
         exe = self._ensure_binary()
         proc = subprocess.Popen(
             [str(exe), "app-server"],
@@ -173,27 +176,53 @@ class CodexAdapter(AgentAdapter):
             env=self._env,
             shell=False,
         )
+        stdout_q: queue.Queue[str | None] = queue.Queue()
+        stderr_chunks: list[str] = []
+
+        def _drain_stdout() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        stdout_q.put(line)
+            finally:
+                stdout_q.put(None)
+
+        def _drain_stderr() -> None:
+            if proc.stderr is not None:
+                for chunk in iter(lambda: proc.stderr.read(4096), ""):
+                    stderr_chunks.append(chunk)
+
+        t_out = threading.Thread(target=_drain_stdout, daemon=True)
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_out.start()
+        t_err.start()
 
         def rpc(req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
-            assert proc.stdin is not None and proc.stdout is not None
+            assert proc.stdin is not None
             msg = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
             proc.stdin.write(msg + "\n")
             proc.stdin.flush()
             deadline = time.monotonic() + timeout_seconds
-            while time.monotonic() < deadline:
-                line = proc.stdout.readline()
-                if not line:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"codex app-server RPC {method} timed out after {timeout_seconds}s")
+                try:
+                    line = stdout_q.get(timeout=remaining)
+                except queue.Empty as exc:
+                    raise TimeoutError(f"codex app-server RPC {method} timed out after {timeout_seconds}s") from exc
+                if line is None:
                     break
-                line = line.strip()
-                if not line:
+                raw = line.strip()
+                if not raw:
                     continue
                 try:
-                    obj = json.loads(line)
+                    obj = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
                 if isinstance(obj, dict) and obj.get("id") == req_id:
                     return obj
-            raise TimeoutError(f"codex app-server RPC {method} timed out")
+            raise TimeoutError(f"codex app-server RPC {method} ended without response")
 
         try:
             init = rpc(1, "initialize", {"clientInfo": {"name": "ai-devflow", "version": "0.2.0"}})
@@ -212,10 +241,13 @@ class CodexAdapter(AgentAdapter):
             }
         finally:
             try:
-                proc.terminate()
-                proc.wait(timeout=5)
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=3)
             except Exception:
                 terminate_process_tree(proc.pid)
+            t_out.join(timeout=1)
+            t_err.join(timeout=1)
 
     def check_available(self) -> AvailabilityResult:
         if self._binary is None or not self._binary.is_file():
@@ -247,15 +279,21 @@ class CodexAdapter(AgentAdapter):
     def _update_capabilities_from_models(self, models: list[dict[str, Any]]) -> None:
         model_ids: list[str] = []
         efforts: set[str] = set()
+        per_model_efforts: dict[str, tuple[str, ...]] = {}
         for entry in models:
             if not isinstance(entry, dict):
                 continue
             mid = entry.get("model") or entry.get("id")
-            if isinstance(mid, str) and mid:
-                model_ids.append(mid)
+            if not isinstance(mid, str) or not mid:
+                continue
+            model_ids.append(mid)
+            m_efforts: list[str] = []
             for eff in entry.get("supportedReasoningEfforts") or []:
                 if isinstance(eff, dict) and isinstance(eff.get("reasoningEffort"), str):
-                    efforts.add(eff["reasoningEffort"])
+                    ev = eff["reasoningEffort"]
+                    efforts.add(ev)
+                    m_efforts.append(ev)
+            per_model_efforts[mid] = tuple(m_efforts)
         self._cached_models = tuple(model_ids)
         self._cached_efforts = tuple(sorted(efforts))
         self._cached_caps = AdapterCapabilities(
@@ -267,6 +305,7 @@ class CodexAdapter(AgentAdapter):
             cancel=True,
             readonly_enforcement=True,
             evidence="codex app-server model/list",
+            model_reasoning_efforts=per_model_efforts,
         )
 
     def get_capabilities(self) -> AdapterCapabilities:
@@ -374,11 +413,35 @@ class CodexAdapter(AgentAdapter):
         else:
             overage_risk = None
 
-        if ordinary_allowed is False or rate_limit_reached is not None or spend_reached is True:
+        # Collect ALL rate-limit windows (primary, secondary, and rateLimitsByLimitId)
+        window_usages: list[tuple[str, float]] = []
+        for win_name in ("primary", "secondary"):
+            w = rl.get(win_name)
+            if isinstance(w, dict) and isinstance(w.get("usedPercent"), (int, float)):
+                window_usages.append((win_name, float(w["usedPercent"])))
+        by_limit = limits.get("rateLimitsByLimitId")
+        if isinstance(by_limit, dict):
+            for lim_id, lim_obj in by_limit.items():
+                if not isinstance(lim_obj, dict):
+                    continue
+                for win_name in ("primary", "secondary"):
+                    w = lim_obj.get(win_name)
+                    if isinstance(w, dict) and isinstance(w.get("usedPercent"), (int, float)):
+                        window_usages.append((f"{lim_id}.{win_name}", float(w["usedPercent"])))
+                if lim_obj.get("rateLimitReachedType") is not None or lim_obj.get("spendControlReached") is True:
+                    rate_limit_reached = lim_obj.get("rateLimitReachedType") or "limit_reached"
+
+        used_pct = primary.get("usedPercent")
+        exhausted_windows = [name for name, pct in window_usages if pct >= 100]
+        if ordinary_allowed is False or rate_limit_reached is not None or spend_reached is True or exhausted_windows:
             quota_status = "exhausted"
-            reason = "Codex subscription rate limit or spend control reached"
-        elif isinstance(used_pct, (int, float)):
-            quota_status = "exhausted" if used_pct >= 100 else "available"
+            reason = (
+                f"Codex subscription window exhausted: {exhausted_windows}"
+                if exhausted_windows
+                else "Codex subscription rate limit or spend control reached"
+            )
+        elif window_usages:
+            quota_status = "available"
             reason = f"ChatGPT subscription active (used={used_pct}%), zero extra credits"
         else:
             quota_status = "unknown"
@@ -485,6 +548,16 @@ class CodexAdapter(AgentAdapter):
             pre_head=pre_head,
             pre_status=pre_status,
         )
+
+        def _drain_stderr() -> None:
+            if proc.stderr is not None:
+                for chunk in iter(lambda: proc.stderr.read(4096), ""):
+                    state.stderr_chunks.append(chunk)
+
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_err.start()
+        state.stderr_thread = t_err
+
         handle = RunHandle(run_id=request.run_id, provider=self.provider, session_id=resume_session_id, pid=proc.pid)
         with self._lock:
             self._runs[request.run_id] = state
@@ -609,7 +682,9 @@ class CodexAdapter(AgentAdapter):
             )
         try:
             exit_code = state.proc.wait(timeout=15)
-            stderr = state.proc.stderr.read() if state.proc.stderr else ""
+            if state.stderr_thread is not None:
+                state.stderr_thread.join(timeout=2)
+            stderr = "".join(state.stderr_chunks)
             state.stderr_text = redact_text(stderr)
 
             raw_output: str | None = None

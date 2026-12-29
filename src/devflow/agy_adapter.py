@@ -72,6 +72,8 @@ class _AgyRunState:
     cancelled: bool = False
     required_step_denied: bool = False
     stderr_text: str = ""
+    stderr_chunks: list[str] = field(default_factory=list)
+    stderr_thread: threading.Thread | None = None
     usage: dict[str, Any] | None = None
 
 
@@ -132,8 +134,10 @@ class AgyAdapter(AgentAdapter):
         except Exception as exc:
             return AvailabilityResult(installed="unknown", version=None, reason=str(exc))
 
-    def _parse_models(self, stdout: str) -> tuple[str, ...]:
+    def _parse_models_with_efforts(self, stdout: str) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]]]:
         ids: list[str] = []
+        per_model: dict[str, tuple[str, ...]] = {}
+        known_efforts = ("none", "low", "medium", "high", "xhigh", "max")
         for line in stdout.splitlines():
             line = line.strip()
             if not line or line.startswith("Fetching"):
@@ -141,7 +145,16 @@ class AgyAdapter(AgentAdapter):
             model_id = line.split("\t", 1)[0].strip()
             if model_id and " " not in model_id:
                 ids.append(model_id)
-        return tuple(ids)
+                tail = model_id.rsplit("-", 1)[-1]
+                if tail in known_efforts:
+                    per_model[model_id] = (tail,)
+                else:
+                    per_model[model_id] = known_efforts
+        return tuple(ids), per_model
+
+    def _parse_models(self, stdout: str) -> tuple[str, ...]:
+        ids, _ = self._parse_models_with_efforts(stdout)
+        return ids
 
     def get_capabilities(self) -> AdapterCapabilities:
         if self._cached_caps is not None:
@@ -150,7 +163,7 @@ class AgyAdapter(AgentAdapter):
             proc = self._run_cli(["models"], timeout=25)
             if proc.returncode != 0:
                 raise RuntimeError(f"agy models exited {proc.returncode}")
-            models = self._parse_models(proc.stdout)
+            models, per_model = self._parse_models_with_efforts(proc.stdout)
             self._cached_caps = AdapterCapabilities(
                 supported_models=models,
                 reasoning_efforts=("none", "low", "medium", "high", "xhigh", "max"),
@@ -160,6 +173,7 @@ class AgyAdapter(AgentAdapter):
                 cancel=True,
                 readonly_enforcement=False,  # File-level deny rules only; P2 assigns Codex for read-only review
                 evidence="agy models",
+                model_reasoning_efforts=per_model,
             )
             return self._cached_caps
         except Exception as exc:
@@ -198,6 +212,16 @@ class AgyAdapter(AgentAdapter):
 
         login_text = (login_proc.stdout or "").strip()
         acct_hash = hashlib.sha256(login_text.encode("utf-8")).hexdigest()[:12]
+        is_oauth = "oauth" in login_text.lower()
+        if not is_oauth:
+            return AuthCheckResult(
+                auth_status="authenticated" if login_text else "unknown",
+                billing_source="unknown",
+                overage_risk=None,
+                quota_status="unknown",
+                reason="Login output did not confirm OAuth subscription billing",
+                evidence={"account_ref": f"acct-{acct_hash}", "cli_version": self._cached_version},
+            )
         if usage_proc.returncode != 0:
             return AuthCheckResult(
                 auth_status="authenticated",
@@ -375,6 +399,16 @@ class AgyAdapter(AgentAdapter):
             shell=False,
         )
         state = _AgyRunState(request=request, proc=proc, temp_dir=temp_dir, session_id=resume_session_id)
+
+        def _drain_stderr() -> None:
+            if proc.stderr is not None:
+                for chunk in iter(lambda: proc.stderr.read(4096), ""):
+                    state.stderr_chunks.append(chunk)
+
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_err.start()
+        state.stderr_thread = t_err
+
         handle = RunHandle(run_id=request.run_id, provider=self.provider, session_id=resume_session_id, pid=proc.pid)
         with self._lock:
             self._runs[request.run_id] = state
@@ -414,24 +448,36 @@ class AgyAdapter(AgentAdapter):
                 ev_name = str(obj.get("event") or obj.get("type") or "")
 
                 if ev_name == "init":
+                    init_obj = obj.get("init") if isinstance(obj.get("init"), dict) else obj
                     ev = AgentEvent(
                         state.event_seq,
                         "started",
-                        {"model": obj.get("model"), "cwd_present": bool(obj.get("cwd"))},
+                        {"model": init_obj.get("model"), "cwd_present": bool(init_obj.get("cwd"))},
                         dedupe_key=f"{handle.run_id}:seq:{state.event_seq}",
                     )
                 elif ev_name == "step_update":
-                    step_state = str(obj.get("state") or "")
-                    tool_name = str(obj.get("tool") or "")
-                    denied = step_state == "ERROR" and obj.get("error") == "TOOL_ERROR"
-                    # Guard-dir denial is tested separately; only workspace file tools count as required if specified
+                    inner = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else obj
+                    step_state = str(inner.get("state") or "")
+                    tool_info = inner.get("tool_info") if isinstance(inner.get("tool_info"), dict) else {}
+                    tool_name = str(tool_info.get("name") or inner.get("tool") or "")
+                    err_obj = tool_info.get("error") if isinstance(tool_info.get("error"), dict) else {}
+                    err_type = str(err_obj.get("type") or inner.get("error") or "")
+                    err_msg = str(err_obj.get("message") or "")
+                    denied = step_state == "ERROR" and err_type == "TOOL_ERROR"
+                    # Guard-dir denial is tested separately; otherwise ERROR/TOOL_ERROR marks required_step_denied
                     allow_expected_guard = bool(state.request.metadata.get("allow_guard_denial", False))
                     if denied and not allow_expected_guard:
                         state.required_step_denied = True
                     ev = AgentEvent(
                         state.event_seq,
                         "tool_denied" if denied else ("tool_result" if tool_name else "progress"),
-                        {"step": obj.get("step"), "state": step_state, "tool": tool_name},
+                        {
+                            "step": inner.get("step_index", inner.get("step")),
+                            "state": step_state,
+                            "tool": tool_name,
+                            "error_type": err_type,
+                            "error_message": redact_text(err_msg) if err_msg else "",
+                        },
                         required_step=denied and not allow_expected_guard,
                         denied=denied,
                         dedupe_key=f"{handle.run_id}:seq:{state.event_seq}",
@@ -493,7 +539,11 @@ class AgyAdapter(AgentAdapter):
             )
         try:
             exit_code = state.proc.wait(timeout=15)
-            stderr = state.proc.stderr.read() if state.proc.stderr else ""
+            if state.stderr_thread is not None:
+                state.stderr_thread.join(timeout=2)
+            stderr = "".join(state.stderr_chunks) if state.stderr_chunks else (
+                state.proc.stderr.read() if state.proc.stderr else ""
+            )
             state.stderr_text = redact_text(stderr)
 
             structured, terminal, env_err = extract_antigravity_result(state.raw_events)
