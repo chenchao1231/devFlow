@@ -150,13 +150,22 @@ class EvidenceStore:
         evidence_id: str,
         *,
         project_id: str,
+        stage_id: str | None = None,
         candidate_commit: str | None = None,
+        require_commit: bool = False,
+        allowed_kinds: set[str] | frozenset[str] | None = None,
     ) -> bool:
         rec = self.get_record(evidence_id)
         if not rec:
             return False
         if rec["project_id"] != project_id:
             return False
-        if candidate_commit and rec["candidate_commit"] and rec["candidate_commit"] != candidate_commit:
+        if stage_id is not None and rec["stage_id"] != stage_id:
+            return False
+        if require_commit and not rec["candidate_commit"]:
+            return False
+        if candidate_commit is not None and rec["candidate_commit"] != candidate_commit:
+            return False
+        if allowed_kinds is not None and rec["kind"] not in allowed_kinds:
             return False
         return self.verify(evidence_id)

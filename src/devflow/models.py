@@ -58,6 +58,7 @@ class RunStatus(str, Enum):
 
 
 ACTIVE_RUN_STATUSES = (RunStatus.STARTING.value, RunStatus.RUNNING.value, RunStatus.UNKNOWN.value)
+VALID_TERMINAL_EVENTS = frozenset({"turn.completed", "result.SUCCESS"})
 
 
 class RunRole(str, Enum):
@@ -65,6 +66,9 @@ class RunRole(str, Enum):
     DEVELOPER = "developer"
     REVIEWER = "reviewer"
     SECRETARY = "secretary"
+
+
+READONLY_ROLES = frozenset({RunRole.REVIEWER.value, RunRole.SECRETARY.value})
 
 
 class DispatchKind(str, Enum):
@@ -134,6 +138,10 @@ class RoleConfig:
     max_retries: int = 1
     enabled: bool = True
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.role in READONLY_ROLES and not self.readonly:
+            object.__setattr__(self, "readonly", True)
 
     def to_snapshot_dict(self) -> dict[str, Any]:
         return {

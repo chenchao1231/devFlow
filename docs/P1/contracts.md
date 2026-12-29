@@ -63,14 +63,16 @@
 - `settings`：`key` 主键（如 `max_concurrency`, `max_remediation_rounds`）
 - `projects`：`project_id` 主键，含 `workspace_raw`, `workspace_key`（规范化路径）, `quota_recovery_policy`（默认 `auto`）
 - `plan_versions`：`UNIQUE(project_id, version)`
-- `stages`：`UNIQUE(project_id, plan_version, stage_id)`，记录 `status`, `current_step`, `remediation_count`, `pause_source`, `pause_reason`, `restricted_role`
+- `stages`：`UNIQUE(project_id, plan_version, stage_id)`，记录 `status`, `current_step`, `remediation_count`, `review_round`, `pause_source`, `pause_reason`, `pause_epoch`, `restricted_role`
+- `role_configs`：`PRIMARY KEY(project_id, role)`（持久化尚未运行过的角色配置，保证首次恢复即可派发下游/评审）
 - `role_snapshots`：不可变角色配置快照
 - `runs`：`run_id` 主键，`UNIQUE(idempotency_key)`
-- `queue_items`：`queue_id` 主键，`UNIQUE(dedupe_key)`（保证重复恢复通知只入队一次）
+- `queue_items`：`queue_id` 主键，`UNIQUE(dedupe_key)`（保证重复恢复通知只入队一次；额度恢复键含 `pause_epoch`）
 - `workspace_locks`：`workspace_key` 主键（保证跨别名物理互斥）
 - `candidates`：`UNIQUE(project_id, stage_id, commit_sha)`，含 `parent_sha`, `base_sha`
 - `test_records`：`UNIQUE(project_id, candidate_commit, test_id)`
-- `reviews`：`UNIQUE(project_id, stage_id, candidate_commit, review_round)`（防止同轮重复写入结论）
+- `reviews`：`UNIQUE(project_id, stage_id, candidate_commit, review_round)`（仅存正式质量门槛判定，防止同轮重复写入结论）
+- `review_attempts`：`run_id` 主键（记录异常/格式错误/超时等评审尝试，避免占用合法重试轮次）
 - `issues` & `issue_history`：保留稳定 ID、首次发现轮次与历次证据变更
 - `events`：`UNIQUE(run_id, event_seq)` 及 `UNIQUE(project_id, dedupe_key)`（去重重复事件）
 - `evidence_files`：保存落盘相对路径、类型与 `sha256` 校验和

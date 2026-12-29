@@ -7,7 +7,7 @@ from pathlib import Path
 
 from devflow.models import utc_now_iso
 
-LATEST_SCHEMA_VERSION = 1
+LATEST_SCHEMA_VERSION = 2
 
 MIGRATIONS: list[tuple[int, str]] = [
     (
@@ -258,6 +258,33 @@ MIGRATIONS: list[tuple[int, str]] = [
             dedupe_key TEXT NOT NULL UNIQUE,
             status TEXT NOT NULL,
             affected_projects_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL
+        );
+        """,
+    ),
+    (
+        2,
+        """
+        ALTER TABLE stages ADD COLUMN pause_epoch INTEGER NOT NULL DEFAULT 0;
+
+        CREATE TABLE IF NOT EXISTS role_configs (
+            project_id TEXT NOT NULL REFERENCES projects(project_id),
+            role TEXT NOT NULL,
+            config_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, role)
+        );
+
+        CREATE TABLE IF NOT EXISTS review_attempts (
+            run_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            stage_id TEXT NOT NULL,
+            candidate_commit TEXT NOT NULL,
+            review_round INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            error_category TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            evidence_id TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
         """,
